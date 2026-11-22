@@ -6,6 +6,7 @@ import yaml
 
 from prism.v6 import cli
 from prism.v6.config import load_config, plan
+from prism.v3.audit import formal_policy_episodes, required_stages
 from prism.v3.linear_ppo import _recipe
 
 
@@ -62,6 +63,22 @@ def test_v6_plan_is_budget_capped_and_does_not_start_compute_or_api():
     assert recipe["protocol"] == "v6_budget_capped_linear_reward_n20000_distributed_ppo_v1"
     assert recipe["preference_budget"] == 20000
     assert recipe["formal_horizon"] == 16384
+
+
+def test_v6_complete_audit_uses_formal_linear_ppo_receipts():
+    config = load_config(V6)
+    stages = required_stages(config)
+    assert formal_policy_episodes(config) == 16384
+    assert "linear-ppo-admission" in stages
+    assert "linear-ppo-critic-warmup-empirical" in stages
+    assert "linear-ppo-critic-warmup-prism" in stages
+    assert "linear-ppo-audit-empirical" in stages
+    assert "linear-ppo-audit-prism" in stages
+    assert "linear-ppo-ifeval-empirical" in stages
+    assert "linear-ppo-ifeval-prism" in stages
+    assert "lora-ppo-ifeval-sft" in stages
+    assert "critic-warmup-empirical" not in stages
+    assert "ppo-common-acceptance" not in stages
 
 
 @pytest.mark.parametrize("mutation", [

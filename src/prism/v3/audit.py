@@ -8,11 +8,39 @@ from .study import independent_design_audit, lambda_name
 
 
 def required_stages(c):
-    return ["data", "features", "geometry", "geometry-audit"] + ["design-" + lambda_name(v) for v in c["design"]["lambdas"]] + [
-        "design-report", "study-selection", "sampling", "reward", "training-audit", "shared-sft", "normalization",
-        "critic-warmup-empirical", "critic-warmup-prism", "ppo-common-acceptance",
-        "policy-empirical", "policy-prism", "eval-sft", "eval-empirical", "eval-prism",
-        "judge-export", "judge-import", "aggregate"]
+    stages = (["data", "features", "geometry", "geometry-audit"]
+              + ["design-" + lambda_name(v) for v in c["design"]["lambdas"]]
+              + ["design-report", "study-selection", "sampling", "reward",
+                 "training-audit", "shared-sft", "normalization"])
+    if isinstance(c.get("v6"), dict):
+        # V6 uses the formally admitted synchronous four-GPU linear-PPO path,
+        # not the legacy single-card pilot stage names.  Bind the final audit
+        # to both independent policy audits and every declared evaluation.
+        stages += [
+            "upstream-import", "linear-ppo-admission",
+            "linear-ppo-smoke-empirical", "linear-ppo-smoke-prism",
+            "linear-ppo-critic-warmup-empirical", "linear-ppo-critic-warmup-prism",
+            "policy-empirical", "policy-prism",
+            "linear-ppo-audit-empirical", "linear-ppo-audit-prism",
+            "eval-sft", "eval-empirical", "eval-prism",
+            "judge-export", "judge-import", "aggregate",
+            "lora-ppo-ifeval-sft", "linear-ppo-ifeval-empirical",
+            "linear-ppo-ifeval-prism",
+        ]
+    else:
+        stages += [
+            "critic-warmup-empirical", "critic-warmup-prism", "ppo-common-acceptance",
+            "policy-empirical", "policy-prism", "eval-sft", "eval-empirical", "eval-prism",
+            "judge-export", "judge-import", "aggregate",
+        ]
+    return stages
+
+
+def formal_policy_episodes(c):
+    for contract in ("v6", "v5"):
+        if isinstance(c.get(contract), dict):
+            return c[contract]["formal_ppo_episodes"]
+    return c["ppo"]["total_episodes"]
 
 
 def audit_geometry(c):
@@ -96,7 +124,7 @@ def audit(c, *, require_complete=False):
     for method in c["study"]["methods"]:
         if "policy-" + method in snapshot["completed_stages"]:
             report = read_json(run.file(f"policy/{method}/report.json"))
-            total = c["ppo"]["total_episodes"]
+            total = formal_policy_episodes(c)
             rounds = total // c["ppo"]["rollout_batch_size"]
             expected_steps = rounds * c["ppo"]["num_ppo_epochs"] * c["ppo"]["num_mini_batches"]
             actual = report.get("actual_optimizer_steps", {})
