@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "protocol": "olmo1b_hh_v6_evaluation_registry_v1",
+  "created_at": "2026-11-22",
+  "scope": {
+    "sft_model": "allenai/OLMo-2-0425-1B-SFT",
+    "sft_revision": "0d85a3d037876ce6ac7d4311d994400fc66ac27f",
+    "preference_data": "Anthropic/hh-rlhf",
+    "preference_data_revision": "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa",
+    "preference_budget": 20000,
+    "design_lambda": 0.001,
+    "formal_ppo_episodes": 16384,
+    "scheduler_total_episodes": 65536
+  },
+  "counts": {
+    "reward_runs": 6,
+    "ppo_runs": 2,
+    "luna_comparisons": 3
+  },
+  "design": {
+    "solver": "capped_simplex_away_step_frank_wolfe",
+    "constraints": "sum(q)=1, 0<=q_i<=1/N",
+    "objective": 8.107926150623006,
+    "positive_support": 24635,
+    "effective_sample_size": 21623.929252549297,
+    "weight_upper_bound": 0.00005,
+    "independent_relative_fw_gap": 0.00008964676136675029,
+    "evidence": {
+      "path": "local/v6-execution/20k-final/design/lambda-0.001/report.json",
+      "sha256": "7233e4a8c51fb0336d06083c3de894830ae3cd85b411f90e136378ba469bcde5"
+    }
+  },
+  "sampling": {
+    "empirical_protocol": "weighted_without_replacement_gumbel_v1",
+    "prism_protocol": "fixed_size_dependent_rounding_v1",
+    "unique_pairs_per_method": 20000,
+    "shared_pairs": 2518,
+    "union_pairs": 37482
+  },
+  "reward_runs": [
+    {
+      "id": "reward-linear-empirical-n20000-l2-0.001",
+      "method": "empirical",
+      "l2": 0.001,
+      "selected": false,
+      "metrics": {"training_accuracy": 0.68235, "training_bt_nll": 0.5831804095596823, "development_accuracy": 0.57666015625, "development_bt_nll": 0.7248200188496565, "development_brier": 0.2565508934042675, "weight_norm": 2.7087856610775445}
+    },
+    {
+      "id": "reward-linear-prism-n20000-l2-0.001",
+      "method": "prism",
+      "l2": 0.001,
+      "selected": false,
+      "metrics": {"training_accuracy": 0.70435, "training_bt_nll": 0.5658026536228057, "development_accuracy": 0.58642578125, "development_bt_nll": 0.6869657929805268, "development_brier": 0.2447531789989501, "weight_norm": 1.5663992333512682}
+    },
+    {
+      "id": "reward-linear-empirical-n20000-l2-0.01",
+      "method": "empirical",
+      "l2": 0.01,
+      "selected": false,
+      "metrics": {"training_accuracy": 0.6758, "training_bt_nll": 0.5928254692068887, "development_accuracy": 0.5859375, "development_bt_nll": 0.6910129721085627, "development_brier": 0.24606274037855036, "weight_norm": 1.5160556753331513}
+    },
+    {
+      "id": "reward-linear-prism-n20000-l2-0.01",
+      "method": "prism",
+      "l2": 0.01,
+      "selected": false,
+      "metrics": {"training_accuracy": 0.7019, "training_bt_nll": 0.5680419603160509, "development_accuracy": 0.58837890625, "development_bt_nll": 0.6798219761973187, "development_brier": 0.24219795446797382, "weight_norm": 1.227533325379426}
+    },
+    {
+      "id": "reward-linear-empirical-n20000-l2-0.1",
+      "method": "empirical",
+      "l2": 0.1,
+      "selected": true,
+      "metrics": {"training_accuracy": 0.6503, "training_bt_nll": 0.6211668417185351, "development_accuracy": 0.59521484375, "development_bt_nll": 0.6692988756972427, "development_brier": 0.23820566030696222, "weight_norm": 0.5106927885452056}
+    },
+    {
+      "id": "reward-linear-prism-n20000-l2-0.1",
+      "method": "prism",
+      "l2": 0.1,
+      "selected": true,
+      "metrics": {"training_accuracy": 0.68935, "training_bt_nll": 0.5880369311351559, "development_accuracy": 0.58935546875, "development_bt_nll": 0.669340316420632, "development_brier": 0.23822839949473143, "weight_norm": 0.5615501539809603}
+    }
+  ],
+  "reward_evidence": [
+    {"l2": 0.001, "path": "local/v6-execution/20k-final/reward/candidates/l2-0.001/report.json", "sha256": "a12f433e134419cc1e868173415275114ba0241a081daefb3b3174b5deef5ced"},
+    {"l2": 0.01, "path": "local/v6-execution/20k-final/reward/candidates/l2-0.01/report.json", "sha256": "5284751dc9719caee16d7ca54b22ec2c7fd88ec7727ef66d47ce3100f8cd2e44"},
+    {"l2": 0.1, "path": "local/v6-execution/20k-final/reward/candidates/l2-0.1/report.json", "sha256": "c5e68cf407915541bf2354191319c01759bcca82f5d4da2a2a1acf6bdf48d1ac"}
+  ],
+  "ppo_runs": [
+    {
+      "id": "ppo-linear-empirical-n20000-ep16384",
+      "method": "empirical",
+      "job_id": 1997177,
+      "status": "completed",
+      "episodes": 16384,
+      "rollout_rounds": 128,
+      "actor_optimizer_steps": 1024,
+      "critic_optimizer_steps": 1024,
+      "metrics": {"luna_vs_sft": 0.67, "luna_ci95": [0.6319875, 0.7070124999999999], "sequence_kl": 13.781969687461853, "mean_response_tokens": 214.8, "eos_rate": 0.988, "ifeval_prompt_strict": 0.39371534195933455, "ifeval_delta_vs_sft": -0.06099815157116451},
+      "evidence": {"path": "local/v6-execution/evidence/raw/policy/empirical/report-00016384.json", "sha256": "cff53325f8e7c3c0ec4e3e71a4c0d23c678f98d73766e137959e6e386d5c5a77"}
+    },
+    {
+      "id": "ppo-linear-prism-n20000-ep16384",
+      "method": "prism",
+      "job_id": 1997178,
+      "status": "completed",
+      "episodes": 16384,
+      "rollout_rounds": 128,
+      "actor_optimizer_steps": 1024,
+      "critic_optimizer_steps": 1024,
+      "metrics": {"luna_vs_sft": 0.7165, "luna_ci95": [0.681, 0.7535], "sequence_kl": 10.328716414093972, "mean_response_tokens": 154.132, "eos_rate": 0.996, "ifeval_prompt_strict": 0.40850277264325324, "ifeval_delta_vs_sft": -0.04621072088724584},
+      "evidence": {"path": "local/v6-execution/evidence/raw/policy/prism/report-00016384.json", "sha256": "174cfddc171c6d1cf87562b2bc95df4a1c11a89487a6a90f2e4a57c7dcbcb831"}
+    }
+  ],
+  "luna_comparisons": [
+    {"name": "prism_vs_empirical", "win_rate": 0.5565, "ci95": [0.517, 0.5940124999999999], "position_disagreement_rate": 0.192},
+    {"name": "prism_vs_sft", "win_rate": 0.7165, "ci95": [0.681, 0.7535], "position_disagreement_rate": 0.142},
+    {"name": "empirical_vs_sft", "win_rate": 0.67, "ci95": [0.6319875, 0.7070124999999999], "position_disagreement_rate": 0.104}
+  ],
+  "integrity": {
+    "aggregate_sha256": "384e78f04303d4882b40fbe65a5dce3b4fa8b1c64603c5d0c73e4d19c5c62555",
+    "aggregate_receipt_sha256": "bede947fbaa013a144d308052eee15f44a52750fe42e86a592cbf0a7c022d017",
+    "final_audit_sha256": "5988986f6cae74f7f3f1087ccecc007d173d076104d45a41b50fa70d0988a496",
+    "final_audit_receipt_sha256": "68b531a98ccf78ed455a7cf9b9a26d84980986564181e6366d456e1a9fbf2b4f",
+    "final_status": "formal_experiment_complete"
+  }
+}
