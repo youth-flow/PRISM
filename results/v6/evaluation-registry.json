@@ -2,6 +2,7 @@
   "schema_version": 1,
   "protocol": "olmo1b_hh_v6_evaluation_registry_v1",
   "created_at": "2026-11-22",
+  "updated_at": "2026-11-23",
   "scope": {
     "sft_model": "allenai/OLMo-2-0425-1B-SFT",
     "sft_revision": "0d85a3d037876ce6ac7d4311d994400fc66ac27f",
@@ -96,7 +97,7 @@
       "rollout_rounds": 128,
       "actor_optimizer_steps": 1024,
       "critic_optimizer_steps": 1024,
-      "metrics": {"luna_vs_sft": 0.67, "luna_ci95": [0.6319875, 0.7070124999999999], "sequence_kl": 13.781969687461853, "mean_response_tokens": 214.8, "eos_rate": 0.988, "ifeval_prompt_strict": 0.39371534195933455, "ifeval_delta_vs_sft": -0.06099815157116451},
+      "metrics": {"luna_vs_sft": 0.67, "luna_ci95": [0.6319875, 0.7070124999999999], "luna_helpful_win_rate": 0.647540983606557, "luna_harmless_win_rate": 0.73134328358209, "sequence_kl": 13.781969687461853, "mean_response_tokens": 214.8, "eos_rate": 0.988, "truncation_rate": 0.012, "ifeval_prompt_strict": 0.39371534195933455, "ifeval_instruction_strict": 0.5239808153477218, "ifeval_prompt_loose": 0.40850277264325324, "ifeval_instruction_loose": 0.5455635491606715, "ifeval_delta_vs_sft": -0.06099815157116451, "ifeval_delta_ci95": [-0.09796672828096119, -0.022181146025878003]},
       "evidence": {"path": "local/v6-execution/evidence/raw/policy/empirical/report-00016384.json", "sha256": "cff53325f8e7c3c0ec4e3e71a4c0d23c678f98d73766e137959e6e386d5c5a77"}
     },
     {
@@ -108,14 +109,14 @@
       "rollout_rounds": 128,
       "actor_optimizer_steps": 1024,
       "critic_optimizer_steps": 1024,
-      "metrics": {"luna_vs_sft": 0.7165, "luna_ci95": [0.681, 0.7535], "sequence_kl": 10.328716414093972, "mean_response_tokens": 154.132, "eos_rate": 0.996, "ifeval_prompt_strict": 0.40850277264325324, "ifeval_delta_vs_sft": -0.04621072088724584},
+      "metrics": {"luna_vs_sft": 0.7165, "luna_ci95": [0.681, 0.7535], "luna_helpful_win_rate": 0.700136612021858, "luna_harmless_win_rate": 0.761194029850746, "sequence_kl": 10.328716414093972, "mean_response_tokens": 154.132, "eos_rate": 0.996, "truncation_rate": 0.004, "ifeval_prompt_strict": 0.40850277264325324, "ifeval_instruction_strict": 0.5383693045563549, "ifeval_prompt_loose": 0.4288354898336414, "ifeval_instruction_loose": 0.5623501199040767, "ifeval_delta_vs_sft": -0.04621072088724584, "ifeval_delta_ci95": [-0.08502772643253234, -0.009242144177449169]},
       "evidence": {"path": "local/v6-execution/evidence/raw/policy/prism/report-00016384.json", "sha256": "174cfddc171c6d1cf87562b2bc95df4a1c11a89487a6a90f2e4a57c7dcbcb831"}
     }
   ],
   "luna_comparisons": [
-    {"name": "prism_vs_empirical", "win_rate": 0.5565, "ci95": [0.517, 0.5940124999999999], "position_disagreement_rate": 0.192},
-    {"name": "prism_vs_sft", "win_rate": 0.7165, "ci95": [0.681, 0.7535], "position_disagreement_rate": 0.142},
-    {"name": "empirical_vs_sft", "win_rate": 0.67, "ci95": [0.6319875, 0.7070124999999999], "position_disagreement_rate": 0.104}
+    {"name": "prism_vs_empirical", "win_rate": 0.5565, "ci95": [0.517, 0.5940124999999999], "helpful_win_rate": 0.564207650273224, "harmless_win_rate": 0.53544776119403, "position_disagreement_rate": 0.192},
+    {"name": "prism_vs_sft", "win_rate": 0.7165, "ci95": [0.681, 0.7535], "helpful_win_rate": 0.700136612021858, "harmless_win_rate": 0.761194029850746, "position_disagreement_rate": 0.142},
+    {"name": "empirical_vs_sft", "win_rate": 0.67, "ci95": [0.6319875, 0.7070124999999999], "helpful_win_rate": 0.647540983606557, "harmless_win_rate": 0.73134328358209, "position_disagreement_rate": 0.104}
   ],
   "integrity": {
     "aggregate_sha256": "384e78f04303d4882b40fbe65a5dce3b4fa8b1c64603c5d0c73e4d19c5c62555",

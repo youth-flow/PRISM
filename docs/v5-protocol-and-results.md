@@ -62,12 +62,12 @@ V5 将已经验证过的研究口径收敛为一条可复现实验主线，并�
 Empirical 的开发准确率高 0.635 个百分点、NLL 低 0.01068；但下游 PPO 结果反向，说明
 冻结线性 Reward 的同分布开发指标不足以判断策略优化后的真实表现。
 
-## V5 主线 PPO 结果（16,384 episodes）
+## V5 主线与正式预算研究 PPO 结果（16,384 episodes）
 
-同源 1B/HH 下共有五次独立 PPO 训练：8k 与 14k 的 Empirical/PRISM 线性 Reward 各两次，
-以及一次全池 LoRA Reward。四次线性 PPO 各只对最终 16k checkpoint 做完整外部评价；
-LoRA PPO 对 16k、32k、65k 三个 checkpoint 做了完整外部评价。因此是五次 PPO 训练、
-七个带 Winrate/KL/IFEval 的 Policy evaluation 对象。2k/8k 等中间闸门只有内部
+同源 1B/HH 下共有七次独立 PPO 训练：8k、10k 与 14k 的 Empirical/PRISM 线性 Reward
+各两次，以及一次全池 LoRA Reward。六次线性 PPO 各只对最终 16k checkpoint 做完整
+外部评价；LoRA PPO 对 16k、32k、65k 三个 checkpoint 做了完整外部评价。因此是七次
+PPO 训练、九个带 Winrate/KL/IFEval 的 Policy evaluation 对象。2k/8k 等中间闸门只有内部
 Reward/KL/critic probe，不冒充完整外部 Policy evaluation。
 
 | 策略 | Luna 对 SFT | IFEval prompt strict | 相对 SFT 差值 | sequence KL |
@@ -80,6 +80,27 @@ Reward/KL/critic probe，不冒充完整外部 Policy evaluation。
 `[55.35%,63.15%]`。结论是：在同一 14k 标签预算下，PRISM 的 HH 偏好收益显著高于
 Empirical，且外部生成 KL 更低；但两者都降低了 IFEval，尤其 PRISM 的配对差值区间全负，
 所以不能表述为“无条件优于 SFT”。
+
+## 10k 正式预算研究 PPO 结果（16,384 episodes）
+
+10k 与14k使用相同的 V5 Design、冻结线性 Reward 结构和 PPO 强度，Empirical/PRISM
+各使用10,000个无重复偏好对。500题 Luna medium、AB/BA共3,000个有效判断；IFEval
+使用官方541题/834指令，KL和回答长度使用同一500题外部生成集。
+
+| 策略 | Luna 对 SFT | IFEval prompt strict | 相对 SFT 差值 | sequence KL | 平均回答 tokens |
+|---|---:|---:|---:|---:|---:|
+| SFT | — | 45.4713% | — | 0 | 109.236 |
+| Empirical 10k | 64.55% `[60.90,68.30]` | 39.0018% | -6.4695pp `[-10.1664,-2.7726]` | 12.7264 | 170.884 |
+| PRISM 10k | 69.85% `[66.05,73.55]` | 38.0776% | -7.3937pp `[-11.4603,-3.3272]` | 9.7950 | 98.628 |
+
+直接主比较 PRISM 对 Empirical 的 Luna 胜率为 **52.85%**，95% CI
+`[48.95%,56.90%]`，位置顺序分歧率17.6%。点估计高于50%，但区间跨过50%，因此10k
+只能记为正向但不显著的预算过渡点；不能写成已证明 PRISM 优于 Empirical。PRISM 的
+外部 KL 和平均回答长度显著更低，但两条策略的 IFEval 配对区间均完全低于 SFT。
+
+完整的四项 IFEval、EOS/truncation、内部固定开发 probe、checkpoint SHA和原始证据 SHA
+登记在 `results/v5/evaluation-registry.json`，独立说明见
+`docs/v5-10k-results-2026-11-21.md`。
 
 ## 8k 预算 PPO 结果（16,384 episodes）
 

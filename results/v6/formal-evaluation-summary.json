@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "protocol": "prism_formal_policy_evaluation_summary_v1",
+  "created_at": "2026-11-23",
+  "scope": {
+    "sft_model": "allenai/OLMo-2-0425-1B-SFT",
+    "sft_revision": "0d85a3d037876ce6ac7d4311d994400fc66ac27f",
+    "preference_data": "Anthropic/hh-rlhf",
+    "preference_data_revision": "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa",
+    "formal_linear_budgets": [10000, 14000, 20000],
+    "formal_linear_ppo_episodes": 16384,
+    "full_pool_lora_control_episodes": [16384, 32768, 65536],
+    "luna_protocol": "500 fixed HH prompts, AB/BA, ties=0.5, gpt-6-luna medium",
+    "ifeval_protocol": "official 541 prompts / 834 instructions, greedy, cap=2048, fixed RNG",
+    "uncertainty_scope": "Prompt bootstrap conditional on one training seed; not across-seed uncertainty"
+  },
+  "reference": {
+    "sft": {
+      "ifeval_prompt_strict": 0.45471349353049906,
+      "generation": {
+        "prompts": 500,
+        "sequence_kl_mc": 0.0,
+        "mean_response_tokens": 109.236,
+        "eos_rate": 0.976,
+        "truncation_rate": 0.024
+      }
+    }
+  },
+  "formal_linear_experiments": [
+    {
+      "id": "v5-n10000",
+      "version": "v5",
+      "preference_pairs_per_method": 10000,
+      "ppo_episodes": 16384,
+      "direct_prism_vs_empirical": {
+        "win_rate": 0.5285,
+        "ci95": [0.4895, 0.569],
+        "position_disagreement_rate": 0.176
+      },
+      "policies": {
+        "empirical": {
+          "luna_vs_sft": {"win_rate": 0.6455, "ci95": [0.609, 0.683], "position_disagreement_rate": 0.136},
+          "generation": {"sequence_kl_mc": 12.726437782377005, "mean_response_tokens": 170.884, "eos_rate": 0.99, "truncation_rate": 0.01},
+          "ifeval": {"prompt_strict": 0.3900184842883549, "instruction_strict": 0.5083932853717026, "prompt_loose": 0.4121996303142329, "instruction_loose": 0.5359712230215827, "paired_prompt_strict_delta_vs_sft": -0.06469500924214418, "paired_delta_ci95": [-0.10166358595194085, -0.027726432532347505]}
+        },
+        "prism": {
+          "luna_vs_sft": {"win_rate": 0.6985, "ci95": [0.6605, 0.7355125], "position_disagreement_rate": 0.114},
+          "generation": {"sequence_kl_mc": 9.79503355193138, "mean_response_tokens": 98.628, "eos_rate": 0.998, "truncation_rate": 0.002},
+          "ifeval": {"prompt_strict": 0.3807763401109057, "instruction_strict": 0.4988009592326139, "prompt_loose": 0.3974121996303142, "instruction_loose": 0.5203836930455635, "paired_prompt_strict_delta_vs_sft": -0.07393715341959335, "paired_delta_ci95": [-0.11460258780036968, -0.033271719038817]}
+        }
+      },
+      "source": "results/v5/evaluation-registry.json"
+    },
+    {
+      "id": "v5-n14000",
+      "version": "v5",
+      "preference_pairs_per_method": 14000,
+      "ppo_episodes": 16384,
+      "direct_prism_vs_empirical": {
+        "win_rate": 0.592,
+        "ci95": [0.5535, 0.6315],
+        "helpful_win_rate": 0.5676229508196722,
+        "harmless_win_rate": 0.6585820895522388
+      },
+      "policies": {
+        "empirical": {
+          "luna_vs_sft": {"win_rate": 0.669, "ci95": [0.6305, 0.7065], "helpful_win_rate": 0.6755464480874317, "harmless_win_rate": 0.6511194029850746},
+          "generation": {"sequence_kl_mc": 12.773201878488063, "mean_response_tokens": 185.39, "eos_rate": 0.988, "truncation_rate": 0.012},
+          "ifeval": {"prompt_strict": 0.4195933456561922, "instruction_strict": 0.5371702637889688, "prompt_loose": 0.44731977818853974, "instruction_loose": 0.565947242206235, "paired_prompt_strict_delta_vs_sft": -0.03512014787430684, "paired_delta_ci95": [-0.07393715341959335, 0.0018484288354898336]}
+        },
+        "prism": {
+          "luna_vs_sft": {"win_rate": 0.7135, "ci95": [0.6775, 0.7510125], "helpful_win_rate": 0.7165300546448088, "harmless_win_rate": 0.7052238805970149},
+          "generation": {"sequence_kl_mc": 10.552648082017898, "mean_response_tokens": 167.81, "eos_rate": 0.988, "truncation_rate": 0.012},
+          "ifeval": {"prompt_strict": 0.4048059149722736, "instruction_strict": 0.5347721822541966, "prompt_loose": 0.4288354898336414, "instruction_loose": 0.5635491606714629, "paired_prompt_strict_delta_vs_sft": -0.04990757855822551, "paired_delta_ci95": [-0.09057301293900184, -0.012939001848428836]}
+        }
+      },
+      "source": "results/v5/evaluation-registry.json"
+    },
+    {
+      "id": "v6-n20000",
+      "version": "v6",
+      "preference_pairs_per_method": 20000,
+      "ppo_episodes": 16384,
+      "direct_prism_vs_empirical": {
+        "win_rate": 0.5565,
+        "ci95": [0.517, 0.5940124999999999],
+        "helpful_win_rate": 0.564207650273224,
+        "harmless_win_rate": 0.53544776119403,
+        "position_disagreement_rate": 0.192
+      },
+      "policies": {
+        "empirical": {
+          "luna_vs_sft": {"win_rate": 0.67, "ci95": [0.6319875, 0.7070124999999999], "helpful_win_rate": 0.647540983606557, "harmless_win_rate": 0.73134328358209, "position_disagreement_rate": 0.104},
+          "generation": {"sequence_kl_mc": 13.781969687461853, "mean_response_tokens": 214.8, "eos_rate": 0.988, "truncation_rate": 0.012},
+          "ifeval": {"prompt_strict": 0.39371534195933455, "instruction_strict": 0.5239808153477218, "prompt_loose": 0.40850277264325324, "instruction_loose": 0.5455635491606715, "paired_prompt_strict_delta_vs_sft": -0.06099815157116451, "paired_delta_ci95": [-0.09796672828096119, -0.022181146025878003]}
+        },
+        "prism": {
+          "luna_vs_sft": {"win_rate": 0.7165, "ci95": [0.681, 0.7535], "helpful_win_rate": 0.700136612021858, "harmless_win_rate": 0.761194029850746, "position_disagreement_rate": 0.142},
+          "generation": {"sequence_kl_mc": 10.328716414093972, "mean_response_tokens": 154.132, "eos_rate": 0.996, "truncation_rate": 0.004},
+          "ifeval": {"prompt_strict": 0.40850277264325324, "instruction_strict": 0.5383693045563549, "prompt_loose": 0.4288354898336414, "instruction_loose": 0.5623501199040767, "paired_prompt_strict_delta_vs_sft": -0.04621072088724584, "paired_delta_ci95": [-0.08502772643253234, -0.009242144177449169]}
+        }
+      },
+      "source": "results/v6/evaluation-registry.json"
+    }
+  ],
+  "full_pool_lora_reward_control": {
+    "reward_preference_pairs_seen_at_selected_checkpoint": 147360,
+    "reward_full_training_pairs": 159682,
+    "policy_checkpoints": [
+      {
+        "episodes": 16384,
+        "luna_vs_sft": {"win_rate": 0.6515, "ci95": [0.612, 0.688]},
+        "generation": {"sequence_kl_mc": 5.912182578980922, "mean_response_tokens": 172.776, "eos_rate": 0.972, "truncation_rate": 0.028},
+        "ifeval": {"prompt_strict": 0.42513863216266173, "instruction_strict": 0.5551558752997602, "prompt_loose": 0.45286506469500926, "instruction_loose": 0.5887290167865707, "paired_prompt_strict_delta_vs_sft": -0.029574861367837338, "paired_delta_ci95": [-0.066543438077634, 0.0073937153419593345]}
+      },
+      {
+        "episodes": 32768,
+        "luna_vs_sft": {"win_rate": 0.6465, "ci95": [0.6075, 0.6855]},
+        "generation": {"sequence_kl_mc": 6.443676144361496, "mean_response_tokens": 152.464, "eos_rate": 0.984, "truncation_rate": 0.016},
+        "ifeval": {"prompt_strict": 0.4288354898336414, "instruction_strict": 0.5467625899280576, "prompt_loose": 0.44731977818853974, "instruction_loose": 0.5731414868105515, "paired_prompt_strict_delta_vs_sft": -0.025878003696857672, "paired_delta_ci95": [-0.06284658040665435, 0.009242144177449169]}
+      },
+      {
+        "episodes": 65536,
+        "luna_vs_sft": {"win_rate": 0.659, "ci95": [0.6214875000000001, 0.6955125]},
+        "generation": {"sequence_kl_mc": 6.484311226129532, "mean_response_tokens": 160.83, "eos_rate": 0.99, "truncation_rate": 0.01},
+        "ifeval": {"prompt_strict": 0.4121996303142329, "instruction_strict": 0.5419664268585132, "prompt_loose": 0.42513863216266173, "instruction_loose": 0.564748201438849, "paired_prompt_strict_delta_vs_sft": -0.04251386321626617, "paired_delta_ci95": [-0.07763401109057301, -0.005545286506469501]}
+      }
+    ],
+    "source": "results/v5/evaluation-registry.json",
+    "comparison_limit": "No direct paired PRISM-vs-LoRA Luna judgment; cross-row point estimates are descriptive only."
+  },
+  "supplemental_failure_boundary": {
+    "id": "v5-n8000",
+    "direct_prism_vs_empirical": {"win_rate": 0.4075, "ci95": [0.3665, 0.4505], "helpful_win_rate": 0.35655737704918034, "harmless_win_rate": 0.5466417910447762},
+    "policies": {
+      "empirical": {
+        "luna_vs_sft": {"win_rate": 0.67, "ci95": [0.6305, 0.7085125]},
+        "generation": {"sequence_kl_mc": 12.825166187167168, "mean_response_tokens": 169.97, "eos_rate": 0.996, "truncation_rate": 0.004},
+        "ifeval": {"prompt_strict": 0.4011090573012939, "instruction_strict": 0.5299760191846523, "prompt_loose": 0.4232902033271719, "instruction_loose": 0.5635491606714629, "paired_prompt_strict_delta_vs_sft": -0.053604436229205174, "paired_delta_ci95": [-0.09242144177449169, -0.014787430683918669]}
+      },
+      "prism": {
+        "luna_vs_sft": {"win_rate": 0.562, "ci95": [0.522, 0.6005125]},
+        "generation": {"sequence_kl_mc": 14.463366329669952, "mean_response_tokens": 80.888, "eos_rate": 0.994, "truncation_rate": 0.006},
+        "ifeval": {"prompt_strict": 0.3179297597042514, "instruction_strict": 0.43764988009592326, "prompt_loose": 0.33826247689463956, "instruction_loose": 0.460431654676259, "paired_prompt_strict_delta_vs_sft": -0.1367837338262477, "paired_delta_ci95": [-0.17744916820702403, -0.09796672828096119]}
+      }
+    },
+    "source": "results/v5/evaluation-registry.json",
+    "classification": "important failure boundary; not one of the four formal headline experiment families"
+  },
+  "source_registries": [
+    "results/v5/evaluation-registry.json",
+    "results/v6/evaluation-registry.json"
+  ]
+}

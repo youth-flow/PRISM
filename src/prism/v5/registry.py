@@ -84,9 +84,9 @@ def _validate_run(entry, kind):
     if kind == "ppo" and entry.get("classification") == "v5_budget_study":
         if (entry.get("reward_architecture") != "frozen_linear"
                 or entry.get("episodes") != 16384
-                or entry.get("preference_pairs") != 8000
+                or entry.get("preference_pairs") not in (8000, 10000)
                 or entry.get("method") not in ("empirical", "prism")):
-            raise ValueError("V5 8k PPO study must be frozen-linear/16k-episode")
+            raise ValueError("V5 budget-study PPO must be audited 8k/10k frozen-linear/16k-episode")
     _finite(entry.get("metrics"), f"{entry['id']}.metrics")
     _validate_evidence(entry)
 

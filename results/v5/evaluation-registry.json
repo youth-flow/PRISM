@@ -2,6 +2,7 @@
   "schema_version": 1,
   "protocol": "olmo1b_hh_evaluation_registry_v1",
   "created_at": "2026-11-20",
+  "updated_at": "2026-11-23",
   "scope": {
     "sft_model": "allenai/OLMo-2-0425-1B-SFT",
     "sft_revision": "0d85a3d037876ce6ac7d4311d994400fc66ac27f",
@@ -12,7 +13,7 @@
   },
   "counts": {
     "reward_runs": 20,
-    "ppo_runs": 7
+    "ppo_runs": 9
   },
   "reward_runs": [
     {
@@ -441,6 +442,61 @@
         {"path": "local/v3-execution/lora-ppo/linear-final/hh-results.json", "sha256": "eb7a7e79f5c89a3055155aed70fdc371f19d1c87af2a73c790ece4030dc04cce"},
         {"path": "local/v3-execution/lora-ppo/linear-final/prism-ifeval.json", "sha256": "3134d3e31c60b391a3807c831271a120123e56cccf3604282ea855677e15ca6d"},
         {"path": "local/v3-execution/lora-ppo/linear-final/prism-generation.json", "sha256": "101791bc781825511ef74c656d8198281c33de0cd434a14cd99dea617c4eb382"}
+      ]
+    },
+    {
+      "id": "ppo-linear-empirical-n10000-e16384",
+      "status": "completed",
+      "classification": "v5_budget_study",
+      "method": "empirical",
+      "reward_architecture": "frozen_linear",
+      "preference_pairs": 10000,
+      "episodes": 16384,
+      "scheduler_total_episodes": 65536,
+      "rollout_rounds": 128,
+      "actor_optimizer_steps": 1024,
+      "critic_optimizer_steps": 1024,
+      "checkpoint_sha256": "3c59222f5e366ce76975710b2a8f028ac09cc93efe25ded32e6eb38a516cc93d",
+      "metrics": {
+        "luna_vs_sft": {"win_rate": 0.6455, "ci95": [0.609, 0.683], "prompts": 500, "position_disagreement_rate": 0.136},
+        "ifeval": {"prompts": 541, "instructions": 834, "sft_prompt_strict": 0.45471349353049906, "actor_prompt_strict": 0.3900184842883549, "actor_instruction_strict": 0.5083932853717026, "actor_prompt_loose": 0.4121996303142329, "actor_instruction_loose": 0.5359712230215827, "paired_prompt_delta": -0.06469500924214418, "paired_delta_ci95": [-0.10166358595194085, -0.027726432532347505]},
+        "generation": {"prompts": 500, "sequence_kl_mc": 12.726437782377005, "mean_response_tokens": 170.884, "eos_rate": 0.99, "truncation_rate": 0.01},
+        "internal_probe": {"paired_reward_delta": 1.7746875242566658, "paired_reward_delta_se": 0.05331686085238265, "paired_rlhf_objective_delta": 1.1280143153566367, "paired_rlhf_objective_delta_se": 0.050232957996914594, "sequence_kl_mc": 12.933464178000577, "critic_explained_variance": 0.6255598096709549}
+      },
+      "evidence": [
+        {"path": "local/v5-execution/judge-10k/direct-resume-original/luna-summary.json", "sha256": "6b46aab4cf130c0981a91a8f2b0225f26a0a651f3bb7f4adcd8a5f3c4c3eb0ca"},
+        {"path": "local/v5-execution/10k-progress/evaluation/empirical/ifeval/metrics.json", "sha256": "2215d3ddd5114b9fc2ef9d093160857cf0523d53487920ab2715556144ee9a56"},
+        {"path": "local/v2-execution/scoring-diagnosis/accepted/sft.benchmark.fixed.metrics.json", "sha256": "1fa5ba15d5e4f0b5af7cf3049cddfee294c22a4231d0c4d787263d028ab1eba4"},
+        {"path": "local/v5-execution/10k-progress/evaluation/empirical/generation.metrics.json", "sha256": "ac05a72c8088dc5ad49834683f1a523966bc45a96109088ccec2ecca1e210c23"},
+        {"path": "local/v5-execution/10k-progress/empirical/probes/00016384-dev_probe.json", "sha256": "0a4153d048f0397d36ac38e5d0db938581250377f7a2988eea9b6fa0ba3912f3"}
+      ]
+    },
+    {
+      "id": "ppo-linear-prism-n10000-e16384",
+      "status": "completed",
+      "classification": "v5_budget_study",
+      "method": "prism",
+      "reward_architecture": "frozen_linear",
+      "preference_pairs": 10000,
+      "episodes": 16384,
+      "scheduler_total_episodes": 65536,
+      "rollout_rounds": 128,
+      "actor_optimizer_steps": 1024,
+      "critic_optimizer_steps": 1024,
+      "checkpoint_sha256": "eb7f6183ced7f86f88381a1115c4bc676d124119737a62952ed2cdb3129dd7ab",
+      "metrics": {
+        "luna_vs_empirical": {"win_rate": 0.5285, "ci95": [0.4895, 0.569], "prompts": 500, "position_disagreement_rate": 0.176},
+        "luna_vs_sft": {"win_rate": 0.6985, "ci95": [0.6605, 0.7355125], "prompts": 500, "position_disagreement_rate": 0.114},
+        "ifeval": {"prompts": 541, "instructions": 834, "sft_prompt_strict": 0.45471349353049906, "actor_prompt_strict": 0.3807763401109057, "actor_instruction_strict": 0.4988009592326139, "actor_prompt_loose": 0.3974121996303142, "actor_instruction_loose": 0.5203836930455635, "paired_prompt_delta": -0.07393715341959335, "paired_delta_ci95": [-0.11460258780036968, -0.033271719038817]},
+        "generation": {"prompts": 500, "sequence_kl_mc": 9.79503355193138, "mean_response_tokens": 98.628, "eos_rate": 0.998, "truncation_rate": 0.002},
+        "internal_probe": {"paired_reward_delta": 1.3978466745564608, "paired_reward_delta_se": 0.05036627087716454, "paired_rlhf_objective_delta": 0.8897222830954368, "paired_rlhf_objective_delta_se": 0.04579013811738162, "sequence_kl_mc": 10.162487829220481, "critic_explained_variance": 0.5871682829498291}
+      },
+      "evidence": [
+        {"path": "local/v5-execution/judge-10k/direct-resume-original/luna-summary.json", "sha256": "6b46aab4cf130c0981a91a8f2b0225f26a0a651f3bb7f4adcd8a5f3c4c3eb0ca"},
+        {"path": "local/v5-execution/10k-progress/evaluation/prism/ifeval/metrics.json", "sha256": "f627b489eb57fb62bfca8c72dded8f6cd92e6473fa544ba5eb2a316bc0bb6d28"},
+        {"path": "local/v2-execution/scoring-diagnosis/accepted/sft.benchmark.fixed.metrics.json", "sha256": "1fa5ba15d5e4f0b5af7cf3049cddfee294c22a4231d0c4d787263d028ab1eba4"},
+        {"path": "local/v5-execution/10k-progress/evaluation/prism/generation.metrics.json", "sha256": "d3abadcfc65609f2b3a1431f9bdfc0c77b2a0ea0c3bad96451b05fe9c1b411b4"},
+        {"path": "local/v5-execution/10k-progress/prism/probes/00016384-dev_probe.json", "sha256": "0de664c8ea82db2a04774dfd0a5973674eb60785f1360863e32d32be6a89bf7e"}
       ]
     },
     {

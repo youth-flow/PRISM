@@ -93,7 +93,7 @@ def test_v5_rejects_protocol_drift(section, key, value):
 
 def test_registry_contains_primary_and_separated_controls():
     value = load_registry(REGISTRY)
-    assert value["counts"] == {"reward_runs": 20, "ppo_runs": 7}
+    assert value["counts"] == {"reward_runs": 20, "ppo_runs": 9}
     primary_rewards = [run for run in value["reward_runs"]
                        if run["classification"] == "v5_primary"]
     primary_policies = [run for run in value["ppo_runs"]
@@ -119,7 +119,8 @@ def test_registry_contains_primary_and_separated_controls():
                 ("empirical", 8000, 0.1), ("prism", 8000, 0.1)}
     assert {(run["method"], run["preference_pairs"], run["episodes"])
             for run in budget_policies} == {
-                ("empirical", 8000, 16384), ("prism", 8000, 16384)}
+                ("empirical", 8000, 16384), ("prism", 8000, 16384),
+                ("empirical", 10000, 16384), ("prism", 10000, 16384)}
     assert any(run["architecture"] == "lora_plus_linear"
                and run["classification"] == "out_of_scope_control"
                for run in value["reward_runs"])
@@ -151,6 +152,17 @@ def test_registry_seals_key_reported_results():
     assert prism8["generation"]["sequence_kl_mc"] == pytest.approx(14.463366329669952)
     assert empirical8["ifeval"]["actor_prompt_strict"] == pytest.approx(
         0.4011090573012939)
+    prism10 = policies["ppo-linear-prism-n10000-e16384"]["metrics"]
+    empirical10 = policies["ppo-linear-empirical-n10000-e16384"]["metrics"]
+    assert prism10["luna_vs_empirical"]["win_rate"] == pytest.approx(0.5285)
+    assert prism10["luna_vs_sft"]["win_rate"] == pytest.approx(0.6985)
+    assert empirical10["luna_vs_sft"]["win_rate"] == pytest.approx(0.6455)
+    assert prism10["generation"]["sequence_kl_mc"] == pytest.approx(
+        9.79503355193138)
+    assert empirical10["generation"]["mean_response_tokens"] == pytest.approx(
+        170.884)
+    assert prism10["ifeval"]["actor_prompt_strict"] == pytest.approx(
+        0.3807763401109057)
 
 
 def test_registry_rejects_promoting_lora_control_to_primary():
@@ -165,7 +177,7 @@ def test_cli_validates_and_rejects_lora_execution(capsys):
     cli.main(["validate", "--config", str(CONFIG)])
     output = json.loads(capsys.readouterr().out)
     assert output["structural_validation"] == "passed"
-    assert output["registry"]["counts"] == {"reward_runs": 20, "ppo_runs": 7}
+    assert output["registry"]["counts"] == {"reward_runs": 20, "ppo_runs": 9}
     with pytest.raises(SystemExit, match="rejects non-linear"):
         cli.main(["lora-ppo-policy", "--config", str(CONFIG)])
 
