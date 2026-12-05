@@ -1,0 +1,40 @@
+{
+   "jobs": [
+   ],
+   "meta": {
+     "plugin": {
+       "type": "",
+       "name": "",
+       "data_parser": "data_parser\/v0.0.40",
+       "accounting_storage": "accounting_storage\/slurmdbd"
+     },
+     "client": {
+       "source": "",
+       "user": "yangyanxin",
+       "group": "yangyanxin"
+     },
+     "command": [
+       "sacct",
+       "-X",
+       "-u",
+       "yangyanxin",
+       "-S",
+       "2026-11-23",
+       "-E",
+       "2026-12-06"
+     ],
+     "slurm": {
+       "version": {
+         "major": "23",
+         "micro": "8",
+         "minor": "11"
+       },
+       "release": "23.11.8",
+       "cluster": "ycsc"
+     }
+   },
+   "errors": [
+   ],
+   "warnings": [
+   ]
+ }

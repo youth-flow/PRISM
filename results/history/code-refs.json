@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "v1": {
+    "archive_commit": "782d93f",
+    "note": "V1 main result, diagnostics, FP32 audit, and completed PPO pilot history; also an ancestor of all later mainline branches."
+  },
+  "v2": {
+    "remote_branch": "v2",
+    "tip": "c3f575239936e927bfec88b866644f5ef0c47656"
+  },
+  "v3": {
+    "remote_branch": "v3",
+    "tip": "9239736b577d2063470f9fd2ce7c582d1e98af5e"
+  },
+  "lora": {
+    "remote_branch": "Lora",
+    "tip": "501c2bcacf40b1abbcbc5dcbc32adc98626cf020"
+  },
+  "v4": {
+    "remote_branch": "v4",
+    "tip": "d2ff0c4c490fbb306f99521112f873bd940ee075",
+    "archive_tag": "historical-v4-reward-curve-2026-12-05",
+    "note": "The only historical side branch that is not an ancestor of V6; retained explicitly."
+  },
+  "v5": {
+    "remote_branch": "v5",
+    "tip": "66c673bd32bef3e8f4aedb3b5b100a05fcf0886a"
+  },
+  "v6_and_final_catalog": {
+    "remote_branches": [
+      "main",
+      "v6"
+    ],
+    "archive_tag": "all-history-archive-2026-12-05"
+  },
+  "bundle": {
+    "scope": "all local refs after the final archival commit and both archival tags",
+    "locations": [
+      "local/project-closeout-2026-12-05/all-history/PRISM-all-refs-2026-12-05.bundle",
+      "/online1/yangyanxin/yangyanxin/prism/archive/prism-local-all-history-2026-12-05/PRISM-all-refs-2026-12-05.bundle"
+    ]
+  }
+}

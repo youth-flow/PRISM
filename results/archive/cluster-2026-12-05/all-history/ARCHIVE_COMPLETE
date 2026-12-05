@@ -1,0 +1,8 @@
+created_at=2026-12-05T15:23:33+08:00
+query_start=2026-11-13
+query_end_exclusive=2026-12-06
+job_rows=928
+step_records=1838
+files_in_manifest=8
+bytes_in_manifest=29521918
+sha256_manifest=SHA256SUMS

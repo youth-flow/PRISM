@@ -1,0 +1,12 @@
+scanned_at=2026-12-05T15:23:33+08:00
+scope=all files generated before README/SHA/marker
+openai_or_deepseek_sk_pattern_hits=0
+bearer_token_pattern_hits=0
+pem_private_key_pattern_hits=0
+api_key_password_or_token_assignment_hits=0
+secret_path_pattern_hits=0
+aws_access_key_pattern_hits=0
+github_token_pattern_hits=0
+jwt_pattern_hits=0
+uri_userinfo_pattern_hits=0
+result=no credential material detected

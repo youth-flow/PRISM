@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "query": {
+    "user": "yangyanxin",
+    "start": "2026-11-13",
+    "end_exclusive": "2026-12-06",
+    "jobs_after_2026-11-23": 0
+  },
+  "jobs": {
+    "rows": 928,
+    "state_counts": {
+      "CANCELLED": 28,
+      "COMPLETED": 842,
+      "FAILED": 58
+    },
+    "earliest_start": "2026-11-13T10:48:33+08:00",
+    "latest_end": "2026-11-22T10:51:29+08:00",
+    "nonempty_submit_line": 928,
+    "nonempty_working_directory": 928,
+    "jobs_with_steps": 911,
+    "step_records": 1838
+  },
+  "queue_empty": true,
+  "notes": [
+    "The JSON export safely preserves WorkDir and SubmitLine even when they contain pipe characters.",
+    "Step-level TRES statistics in slurm-accounting-expanded.json retain MaxRSS-equivalent memory maxima.",
+    "The flat PSV is a convenience index and intentionally excludes delimiter-unsafe WorkDir and SubmitLine."
+  ]
+}

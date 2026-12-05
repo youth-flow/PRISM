@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-05T07:26:15.090720+00:00",
+  "scope": "Every PRISM row retained by the Yancheng Slurm accounting database; includes successful, failed, retried, and cancelled attempts.",
+  "source": {
+    "path": "results/archive/cluster-2026-12-05/all-history/slurm-accounting-flat.psv",
+    "sha256": "0e5552fb1c499ec4afa8abd8ca3e39bc29437e2e2cc2fbae7556efe0d4b08169",
+    "columns": [
+      "JobID",
+      "JobIDRaw",
+      "JobName",
+      "State",
+      "ExitCode",
+      "Elapsed",
+      "Start",
+      "End",
+      "AllocCPUS",
+      "AllocTRES",
+      "MaxRSS"
+    ]
+  },
+  "totals": {
+    "rows": 928,
+    "base_jobs": 576,
+    "outcomes": {
+      "cancelled": 28,
+      "completed": 842,
+      "failed": 58
+    },
+    "cpu_core_hours": 3523.9625,
+    "gpu_card_hours": 478.296944
+  },
+  "families": {
+    "platform-validation": {
+      "rows": 5,
+      "base_jobs": 5,
+      "outcomes": {
+        "cancelled": 2,
+        "completed": 3
+      },
+      "cpu_core_hours": 0.002779,
+      "gpu_card_hours": 0.001389,
+      "first_start": "2026-11-13T10:48:33",
+      "last_end": "2026-11-13T21:17:25"
+    },
+    "v1-formal-diagnostics-pilots": {
+      "rows": 189,
+      "base_jobs": 161,
+      "outcomes": {
+        "cancelled": 5,
+        "completed": 156,
+        "failed": 28
+      },
+      "cpu_core_hours": 259.498336,
+      "gpu_card_hours": 33.92361,
+      "first_start": "2026-11-14T03:32:05",
+      "last_end": "2026-11-15T23:57:41"
+    },
+    "v2-two-budget": {
+      "rows": 163,
+      "base_jobs": 163,
+      "outcomes": {
+        "cancelled": 8,
+        "completed": 147,
+        "failed": 8
+      },
+      "cpu_core_hours": 572.434723,
+      "gpu_card_hours": 81.478329,
+      "first_start": "2026-11-16T08:04:39",
+      "last_end": "2026-11-17T14:43:55"
+    },
+    "v3-design-reward": {
+      "rows": 120,
+      "base_jobs": 50,
+      "outcomes": {
+        "completed": 118,
+        "failed": 2
+      },
+      "cpu_core_hours": 90.72555,
+      "gpu_card_hours": 20.267222,
+      "first_start": "2026-11-17T18:05:23",
+      "last_end": "2026-11-18T04:40:45"
+    },
+    "v4-7b-reward-curve": {
+      "rows": 50,
+      "base_jobs": 20,
+      "outcomes": {
+        "cancelled": 1,
+        "completed": 47,
+        "failed": 2
+      },
+      "cpu_core_hours": 72.155555,
+      "gpu_card_hours": 17.01389,
+      "first_start": "2026-11-18T09:55:11",
+      "last_end": "2026-11-18T13:50:05"
+    },
+    "lora-reward-ppo": {
+      "rows": 147,
+      "base_jobs": 63,
+      "outcomes": {
+        "cancelled": 12,
+        "completed": 130,
+        "failed": 5
+      },
+      "cpu_core_hours": 912.700004,
+      "gpu_card_hours": 117.993613,
+      "first_start": "2026-11-18T18:34:24",
+      "last_end": "2026-11-19T17:18:03"
+    },
+    "linear-14k": {
+      "rows": 48,
+      "base_jobs": 20,
+      "outcomes": {
+        "completed": 48
+      },
+      "cpu_core_hours": 409.581669,
+      "gpu_card_hours": 52.884167,
+      "first_start": "2026-11-19T17:40:50",
+      "last_end": "2026-11-20T00:54:15"
+    },
+    "v5-8k": {
+      "rows": 65,
+      "base_jobs": 30,
+      "outcomes": {
+        "completed": 63,
+        "failed": 2
+      },
+      "cpu_core_hours": 395.943333,
+      "gpu_card_hours": 51.020557,
+      "first_start": "2026-11-20T11:55:15",
+      "last_end": "2026-11-20T19:03:45"
+    },
+    "v5-10k": {
+      "rows": 70,
+      "base_jobs": 28,
+      "outcomes": {
+        "completed": 61,
+        "failed": 9
+      },
+      "cpu_core_hours": 394.088887,
+      "gpu_card_hours": 50.815834,
+      "first_start": "2026-11-20T20:21:18",
+      "last_end": "2026-11-21T10:50:20"
+    },
+    "v6-20k": {
+      "rows": 71,
+      "base_jobs": 36,
+      "outcomes": {
+        "completed": 69,
+        "failed": 2
+      },
+      "cpu_core_hours": 416.831667,
+      "gpu_card_hours": 52.898331,
+      "first_start": "2026-11-21T18:39:33",
+      "last_end": "2026-11-22T10:51:29"
+    }
+  },
+  "interpretation": {
+    "row_semantics": "One sacct row per base or array-task record returned by the archival query; not one scientific experiment.",
+    "resource_semantics": "Allocated TRES multiplied by elapsed wall time. Generic gres/gpu is used once; typed GPU entries are fallback only.",
+    "cancelled_semantics": "Cancelled rows include both allocated cancellations and zero-allocation jobs that never ran."
+  }
+}

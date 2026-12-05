@@ -58,6 +58,10 @@ Reward 的过度优化成为与结果相容但尚未由单 seed 唯一证明的�
 
 ## 权威证据
 
+- 从首次平台探针起、含失败重跑与取消项的全历史目录：
+  [`docs/all-experiments-catalog-2026-12-05.md`](all-experiments-catalog-2026-12-05.md)
+- 928 条 Slurm row 的逐行索引与资源汇总：
+  [`results/history`](../results/history)
 - 跨实验单一索引：[`results/v6/formal-evaluation-summary.json`](../results/v6/formal-evaluation-summary.json)
 - V5 完整 registry：[`results/v5/evaluation-registry.json`](../results/v5/evaluation-registry.json)
 - V6 完整 registry：[`results/v6/evaluation-registry.json`](../results/v6/evaluation-registry.json)
@@ -95,6 +99,12 @@ Reward 的过度优化成为与结果相容但尚未由单 seed 唯一证明的�
 
 版本化的集群清单、完成标记、Slurm 快照与清理回执位于
 [`results/archive/cluster-2026-12-05`](../results/archive/cluster-2026-12-05)。
+
+后续全历史审计把查询起点前移到 2026-11-13，补回旧快照遗漏的 5 个平台/网络 probe。
+修正后共有 928 rows / 576 base jobs，完整 `WorkDir`、`SubmitLine` 和 1,838 条 step 记录
+保存在集群 `archive/all-history-2026-12-05` 及本机私有副本；可公开的平面快照、分类和 SHA
+位于 [`results/archive/cluster-2026-12-05/all-history`](../results/archive/cluster-2026-12-05/all-history)。
+该补档不改变任何实验指标。
 
 主归档中原始 10k 集群目录只有 `judge/packet.json`，不足以单独重建由多次本机恢复组成的
 3,000 条有效 Judge 判断。为消除这一单机依赖，完整的 `local/v5-execution/judge-10k`
