@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "source": {
+    "files": 106662,
+    "bytes": 3707685603,
+    "manifest_sha256": "6ca9d7d8cf0f4190803540bb1219dde3904646e1e25ed243f996635ff47a5a7b"
+  },
+  "main_archive": {
+    "name": "prism-local-all-history-2026-12-05.tar.zst",
+    "bytes": 1455753547,
+    "entries": 106649,
+    "sha256": "6214f9227f64ffc047a5886aa886c62156d1406087d82727af5990c1df008256"
+  },
+  "unicode_supplement": {
+    "name": "prism-local-all-history-unicode-supplement-2026-12-05.tar.zst",
+    "bytes": 116543,
+    "mapped_original_paths": 13,
+    "archive_entries": 2,
+    "sha256": "dccd6f3bd77ce1d6ddf7dc81ad944b8d41ff857d5e35ba6a6f6566d46c30c608",
+    "blob_sha256": "8eb313bfb741d184bdedaee1edadcf8e2cf4bf512b960ff93a271e9fb28fc1d4"
+  },
+  "verification": {
+    "manifest_union_complete": true,
+    "local_zstd_test_passed": true,
+    "remote_sha256_matches_local": true,
+    "credential_scan_passed": true
+  },
+  "privacy": "Raw private evidence is retained only locally and in the private Yancheng archive; it is not committed to Git."
+}

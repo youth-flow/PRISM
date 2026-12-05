@@ -14,4 +14,3 @@ headline 结果。
 
 `slurm-job-index.csv` 的一行是 Slurm base/array-task accounting row，不等于一个独立科学实验。
 连续训练的 checkpoint、工程 smoke、诊断和正式实验必须按人读目录中的语义区分。
-
