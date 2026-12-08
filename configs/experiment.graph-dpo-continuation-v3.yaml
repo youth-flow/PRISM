@@ -146,8 +146,8 @@ labels:
   api_key_env: OPENAI_API_KEY
   reasoning_effort: medium
   service_tier: default
-  conservative_max_input_tokens: 3584
-  max_output_tokens: 512
+  conservative_max_input_tokens: 2000
+  max_output_tokens: 896
   answer_orders: [AB, BA]
   tie_allowed: true
   single_tie_resolution: decisive_vote
@@ -167,7 +167,7 @@ labels:
   usd_hard_cap: 120.0
   max_attempts: 2
   worst_case_billed_attempts: 165888
-  worst_case_usd: 102.02112
+  worst_case_usd: 107.495424
   execution_blocked_until_rotated_key_is_in_environment: true
 
 dpo:

@@ -1,4 +1,5 @@
 import json
+import math
 
 import numpy as np
 import pytest
@@ -10,9 +11,11 @@ from prism.graph_dpo.api_labeling import (
 )
 from prism.graph_dpo.api_runner import (
     API_KEY_ENV,
+    CONSERVATIVE_MAX_INPUT_TOKENS,
     CONTINGENCY_PURPOSE,
     HARD_CAP_USD,
     MODEL,
+    MAX_OUTPUT_TOKENS,
     PURPOSE,
     REVIEW_CEILING_USD,
     PROMPT_VERSION,
@@ -38,6 +41,8 @@ def test_profile_references_environment_without_secret_material():
     assert profile["api_key_env"] == "OPENAI_API_KEY"
     assert profile["hard_cap_usd"] == 120
     assert profile["review_ceiling_usd"] == 108
+    assert profile["conservative_max_input_tokens"] == 2000
+    assert profile["max_output_tokens"] == 896
     assert all("sk-" not in str(value) for value in profile.values())
     with pytest.raises(RuntimeError):
         require_api_key_environment({})
@@ -98,23 +103,31 @@ def test_parser_accepts_only_one_schema_bound_output():
 
 def test_dry_run_maximum_for_new_protocol_fits_hard_cap():
     # Every with-replacement draw is a separate label observation.  Max input
-    # includes 2,048 prompt tokens,
-    # two 512-token responses, and a conservative 512-token protocol margin.
+    # The fixed-pool payload audit bounds every base/adjudication request below
+    # 2,000 input tokens; 896 output tokens leave room for Luna reasoning and
+    # the schema-bound answer while the all-retry envelope stays below $108.
     result = dry_run_plan(
-        pilot_edges=1024, main_occurrences=26624, max_input_tokens=3584
+        pilot_edges=1024,
+        main_occurrences=26624,
+        max_input_tokens=CONSERVATIVE_MAX_INPUT_TOKENS,
     )
     assert not result["network_calls_started"]
     assert result["label_observation_keys"] == 27648
     assert result["maximum_requests_with_adjudication"] == 82944
     assert result["maximum_attempts_including_retries"] == 165888
-    assert result["worst_case_usd"] < HARD_CAP_USD
+    assert math.isclose(result["worst_case_usd"], 107.495424, abs_tol=1e-9)
+    assert result["worst_case_usd"] < REVIEW_CEILING_USD < HARD_CAP_USD
 
 
 def test_dry_run_never_relies_on_manual_contingency_to_finish():
     # This plan is below $120 but above the $108 review stop.  It must be
     # rejected before execution rather than assume contingency approval.
     with pytest.raises(ValueError, match="review ceiling"):
-        dry_run_plan(pilot_edges=30_000, main_occurrences=0, max_input_tokens=3584)
+        dry_run_plan(
+            pilot_edges=30_000,
+            main_occurrences=0,
+            max_input_tokens=CONSERVATIVE_MAX_INPUT_TOKENS,
+        )
 
 
 def test_budget_reuses_existing_atomic_ledger_and_stops_labels_at_review_ceiling(tmp_path):
@@ -128,7 +141,7 @@ def test_budget_reuses_existing_atomic_ledger_and_stops_labels_at_review_ceiling
     payload = build_payload([{"role": "user", "content": "x"}], "a", "b")
     assert budget.reserve("edge:AB:0", PURPOSE, MODEL, payload) is None
     assert budget.reserve("edge:AB:0", PURPOSE, MODEL, payload) is not None
-    mutated = dict(payload, max_output_tokens=511)
+    mutated = dict(payload, max_output_tokens=MAX_OUTPUT_TOKENS - 1)
     with pytest.raises(ValueError):
         budget.reserve("edge:AB:0", PURPOSE, MODEL, mutated)
 

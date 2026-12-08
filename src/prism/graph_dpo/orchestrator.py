@@ -646,6 +646,8 @@ def _legacy_template(config):
         main_cross_arm_same_edge="shared_label",
         main_union_deduplicate=True,
         third_adjudication_order="method_blind_edge_id_hash",
+        conservative_max_input_tokens=3584,
+        max_output_tokens=512,
         max_attempts=3,
     )
     return value

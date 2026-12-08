@@ -296,8 +296,12 @@ def validate(config):
             or labels.get("api_key_env") != "OPENAI_API_KEY"
             or labels.get("reasoning_effort") != "medium"
             or labels.get("service_tier") != "default"
-            or labels.get("conservative_max_input_tokens") != 3584
-            or labels.get("max_output_tokens") != 512
+            or labels.get("conservative_max_input_tokens") != (
+                2000 if continuation_v3 else 3584
+            )
+            or labels.get("max_output_tokens") != (
+                896 if continuation_v3 else 512
+            )
             or labels.get("answer_orders") != ["AB", "BA"]
             or labels.get("tie_allowed") is not True
             or labels.get("single_tie_resolution") != "decisive_vote"
@@ -318,7 +322,7 @@ def validate(config):
         raise ValueError("Use the frozen, budget-capped Luna API labeling protocol")
     if continuation_v3:
         if (type(labels.get("worst_case_usd")) not in (int, float)
-                or not math.isclose(labels["worst_case_usd"], 102.02112,
+                or not math.isclose(labels["worst_case_usd"], 107.495424,
                                     rel_tol=0, abs_tol=1e-9)
                 or labels["worst_case_usd"] >= labels["usd_soft_stop"]):
             raise ValueError("Continuation API worst case must remain below the soft stop")

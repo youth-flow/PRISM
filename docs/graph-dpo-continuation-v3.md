@@ -35,7 +35,10 @@ manifest 的 occurrence 顺序投影，不按 canonical edge 去重。
 
 标签协议使用 `gpt-6-luna`，每个 request 最多 2 次 attempt；每个 observation 是 AB、BA，
 仅在冲突或 tie 时增加一次 strict binary adjudication。冻结最坏 billed attempts 为 165,888，
-保守最坏成本为 102.02112 美元，低于 108 美元 review soft stop 和 120 美元 hard cap。
+每次最多 896 个输出 token，固定池全量 payload 的保守输入界为 2,000 token。保守最坏成本为
+107.495424 美元，低于 108 美元 review soft stop 和 120 美元 hard cap。896-token 上限修复了
+首轮正式 Pilot 中少数请求把原 512-token 上限全部用于 reasoning、未生成结构化正文的问题；
+失败 Pilot 的已付费结果与账本原样保留，不用于正式训练。
 
 ## 两个设计求解器
 
