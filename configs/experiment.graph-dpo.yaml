@@ -23,6 +23,8 @@ data:
 
 candidate_pool:
   generated_once_from: reference_policy
+  seed: 11
+  seed_protocol: global_prompt_index_times_k_plus_candidate_v1
   candidates_per_prompt: 6
   candidate_edge_count: 15360
   response_tokens: 512

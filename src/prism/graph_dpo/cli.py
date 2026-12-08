@@ -12,6 +12,7 @@ from .orchestrator import (
     AUTHORIZATION_SCOPES,
     DEFAULT_ARRAY_PARALLELISM,
     DEFAULT_SHARDS,
+    DPO_STAGES,
     build_plan,
     make_execution_authorization,
     ready_stages,
@@ -23,6 +24,7 @@ from .saltcity import (
     execute_preflight,
     make_profile,
     submit_dispatch,
+    validate_gpu_allocation,
     validate_profile,
 )
 
@@ -127,7 +129,7 @@ def _parser():
     profile.add_argument("--gpu-gres-base", required=True)
     for name in (
         "source-dir", "run-dir", "logs-dir", "job-work-dir",
-        "hf-cache-dir", "runtime-cache-dir", "image-path", "plan-path",
+        "hf-cache-dir", "source-manifest-path", "runtime-cache-dir", "image-path", "plan-path",
         "profile-path", "authorization-path", "config-path",
         "container-runtime-executable", "bash-executable",
         "sha256sum-executable", "sbatch-executable",
@@ -172,12 +174,27 @@ def _parser():
     label_dispatch.add_argument("--ledger", required=True)
     label_dispatch.add_argument("--results", required=True)
     label_dispatch.add_argument("--timeout-seconds", type=int, default=180)
+    label_dispatch.add_argument("--workers", type=int, default=1)
     label_dispatch.add_argument("--execute", action="store_true")
 
     label_import = commands.add_parser("label-import", help="validate complete saved labels")
     label_import.add_argument("--packet", required=True)
     label_import.add_argument("--results", required=True)
     label_import.add_argument("--output", required=True)
+
+    seal_import = commands.add_parser(
+        "seal-manual-import",
+        help="locally validate labels and seal a plan-bound import receipt",
+    )
+    seal_import.add_argument("--plan", required=True)
+    seal_import.add_argument(
+        "--stage", choices=("pilot_label_import", "main_label_import"), required=True,
+    )
+    seal_import.add_argument("--receipts-dir", required=True)
+    seal_import.add_argument("--authorization", required=True)
+    seal_import.add_argument("--authorization-token", required=True)
+    seal_import.add_argument("--confirm-plan-sha256", required=True)
+    seal_import.add_argument("--execute", action="store_true")
 
     label_status = commands.add_parser("label-status", help="inspect saved label progress")
     label_status.add_argument("--packet", required=True)
@@ -216,7 +233,7 @@ def main(argv=None):
             value = dispatch_label_packet(
                 args.packet, args.ledger, args.results, execute=args.execute,
                 expected_packet_id=args.expected_packet_id,
-                timeout_seconds=args.timeout_seconds,
+                timeout_seconds=args.timeout_seconds, workers=args.workers,
             )
             _print(value)
             return value
@@ -238,6 +255,7 @@ def main(argv=None):
                 container_source_dir=args.container_source_dir,
                 run_dir=args.run_dir, logs_dir=args.logs_dir,
                 job_work_dir=args.job_work_dir, hf_cache_dir=args.hf_cache_dir,
+                source_manifest_path=args.source_manifest_path,
                 runtime_cache_dir=args.runtime_cache_dir,
                 image_path=args.image_path, image_sha256=args.image_sha256,
                 plan_path=args.plan_path, profile_path=args.profile_path,
@@ -301,6 +319,18 @@ def main(argv=None):
                 )
             _print(value)
             return value
+        if args.command == "seal-manual-import":
+            if not args.execute:
+                parser.error("seal-manual-import requires --execute")
+            from .science_runtime import seal_manual_label_import
+            value = seal_manual_label_import(
+                plan, args.stage, read_json(args.authorization),
+                authorization_token=args.authorization_token,
+                confirm_plan_sha256=args.confirm_plan_sha256,
+                completed_receipts=_receipts(args.receipts_dir),
+            )
+            _print(value)
+            return value
         if args.command == "show":
             matches = [spec for spec in plan["stages"] if spec["stage"] == args.stage]
             if not matches:
@@ -322,15 +352,36 @@ def main(argv=None):
             if args.execute:
                 if not args.config or not args.profile or not args.authorization:
                     parser.error("stage --execute requires --config, --profile and --authorization")
+                array_index = None
                 if args.slurm_array_index_env:
                     index = os.environ.get(args.slurm_array_index_env)
                     if index is None or not index.isdigit():
                         parser.error("Slurm array index environment is absent or invalid")
+                    array_index = int(index)
+                profile = validate_profile(read_json(args.profile))
+                validate_gpu_allocation(plan, args.stage, profile)
                 if args.stage == "preflight":
                     value = execute_preflight(
-                        plan, args.config, validate_profile(read_json(args.profile)),
+                        plan, args.config, profile,
                         authorization, token=args.authorization_token,
                         confirm_plan_sha256=args.confirm_plan_sha256,
+                    )
+                elif args.stage in DPO_STAGES:
+                    from .training_runtime import execute_training_stage
+                    value = execute_training_stage(
+                        plan, args.stage, load_config(args.config), authorization,
+                        authorization_token=args.authorization_token,
+                        confirm_plan_sha256=args.confirm_plan_sha256,
+                        completed_receipts=receipts,
+                    )
+                else:
+                    from .science_runtime import execute_science_stage
+                    value = execute_science_stage(
+                        plan, args.stage, load_config(args.config),
+                        profile, authorization,
+                        authorization_token=args.authorization_token,
+                        confirm_plan_sha256=args.confirm_plan_sha256,
+                        completed_receipts=receipts, array_index=array_index,
                     )
         _print(value)
         return value

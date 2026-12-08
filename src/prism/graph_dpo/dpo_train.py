@@ -606,7 +606,14 @@ def create_dpo_trainer(config, run, *, execution_authorized=False,
 
 
 def train_bound_run(trainer):
-    """Train exactly the sealed interval, then return warmup state or final adapter."""
+    """Train the sealed interval and publish artifacts once under torchrun.
+
+    ``Trainer`` saves its ordinary checkpoints on the world process zero.  The
+    explicit PRISM validation/final-adapter publication must follow the same
+    rule; otherwise four ranks race to create the immutable directory.  Every
+    rank waits before validation and again after publication, then reads the
+    rank-zero receipt so callers observe the same artifact identity.
+    """
     _sha(getattr(trainer, "prism_training_contract_sha256", None),
          "prism_training_contract_sha256")
     run = getattr(trainer, "prism_run", None)
@@ -617,15 +624,37 @@ def train_bound_run(trainer):
     expected_end = getattr(trainer, "prism_optimizer_step_end", None)
     if state is None or getattr(state, "global_step", None) != expected_end:
         raise RuntimeError("Trainer stopped at wrong optimizer step")
+    accelerator = getattr(trainer, "accelerator", None)
+
+    def barrier():
+        if accelerator is not None and hasattr(accelerator, "wait_for_everyone"):
+            accelerator.wait_for_everyone()
+
+    main = (trainer.is_world_process_zero()
+            if hasattr(trainer, "is_world_process_zero") else True)
+    barrier()
     if run == OURS_WARMUP:
         checkpoint = Path(trainer.args.output_dir) / f"checkpoint-{expected_end}"
+        checkpoint_sha = validate_warmup_checkpoint(checkpoint) if main else None
+        barrier()
+        if not main:
+            checkpoint_sha = validate_warmup_checkpoint(checkpoint)
         return {
             "run": run, "train_result": result, "warmup_checkpoint": str(checkpoint),
-            "warmup_checkpoint_sha256": validate_warmup_checkpoint(checkpoint),
+            "warmup_checkpoint_sha256": checkpoint_sha,
         }
-    receipt = finalize_trained_adapter(
-        trainer, getattr(trainer, "prism_final_adapter_save_contract", None)
-    )
+    save_contract = getattr(trainer, "prism_final_adapter_save_contract", None)
+    receipt = finalize_trained_adapter(trainer, save_contract) if main else None
+    barrier()
+    if not main:
+        receipt_path = Path(save_contract["receipt"])
+        if not receipt_path.is_file():
+            raise RuntimeError("Rank-zero final adapter receipt is missing")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if (receipt.get("protocol") != save_contract["protocol"]
+                or artifact_tree_sha256(save_contract["directory"])
+                   != receipt.get("tree_sha256")):
+            raise RuntimeError("Rank-zero final adapter receipt changed")
     return {"run": run, "train_result": result, "adapter_receipt": receipt}
 
 

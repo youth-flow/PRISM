@@ -18,6 +18,8 @@ def test_committed_graph_dpo_contract_is_plan_only_and_frozen():
     assert config["data"]["prompt_count"] == 1024
     assert config["candidate_pool"]["candidates_per_prompt"] == 6
     assert config["candidate_pool"]["candidate_edge_count"] == 15360
+    assert config["candidate_pool"]["seed"] == 11
+    assert config["candidate_pool"]["seed_protocol"] == "global_prompt_index_times_k_plus_candidate_v1"
     assert config["budget"] == {
         "total_preferences": 9216,
         "pilot_preferences": 1024,

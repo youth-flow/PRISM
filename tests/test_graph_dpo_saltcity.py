@@ -11,6 +11,7 @@ from prism.graph_dpo.saltcity import (
     make_profile,
     stage_command,
     submit_dispatch,
+    validate_gpu_allocation,
 )
 
 
@@ -33,6 +34,7 @@ def setup_contract():
         container_source_dir="/opt/prism", run_dir="/storage/prism/graph-v2",
         logs_dir="/storage/prism/logs", job_work_dir="/storage/prism/jobs",
         hf_cache_dir="/storage/prism/hf", runtime_cache_dir="/storage/prism/apptainer-cache",
+        source_manifest_path="/storage/prism/hf/graph-dpo/source.manifest.json",
         image_path="/storage/prism/images/runtime.sif", image_sha256="c" * 64,
         plan_path="/storage/prism/graph-v2/plan.json",
         profile_path="/storage/prism/graph-v2/profile.json",
@@ -56,8 +58,7 @@ def test_strict_array_and_torchrun_command_templates():
         plan, "candidate_rollout_shards", profile, authorization,
         token=token, confirm_plan_sha256=plan["plan_sha256"],
     )
-    assert rollout["submittable"] is False
-    assert "scientific runtime adapter missing" in rollout["blocked_reason"]
+    assert rollout["submittable"] is True
     assert "--array=0-31%8" in rollout["argv"]
     assert "--gres=gpu:a800:1" in rollout["argv"]
     assert "--export=NONE" in rollout["argv"]
@@ -67,6 +68,7 @@ def test_strict_array_and_torchrun_command_templates():
     assert "--cleanenv" in rollout["host_wrapper_argv"][-1]
     assert "--nv" in rollout["host_wrapper_argv"][-1]
     assert "HF_HUB_OFFLINE=1" in rollout["host_wrapper_argv"][-1]
+    assert "HF_HUB_CACHE=/hf" in rollout["host_wrapper_argv"][-1]
     assert '${SLURM_JOB_ID:?}/home:/prism-home' in rollout["host_wrapper_argv"][-1]
 
     dpo = stage_command(
@@ -77,6 +79,53 @@ def test_strict_array_and_torchrun_command_templates():
     assert dpo["payload_argv"][:3] == [
         "torchrun", "--standalone", "--nproc_per_node=4",
     ]
+
+    graph = stage_command(
+        plan, "graph_design_solve", profile, authorization,
+        token=token, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    assert "OMP_NUM_THREADS=1" in graph["host_wrapper_argv"][-1]
+
+    willma = stage_command(
+        plan, "willma_design_solve", profile, authorization,
+        token=token, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    assert "OMP_NUM_THREADS=32" in willma["host_wrapper_argv"][-1]
+
+
+def test_gpu_allocation_gate_checks_count_and_model_before_loading():
+    plan, _, profile = setup_contract()
+
+    class Cuda:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def device_count():
+            return 4
+
+        @staticmethod
+        def get_device_name(index):
+            return f"NVIDIA A800 device {index}"
+
+    torch = SimpleNamespace(cuda=Cuda())
+    env = {"PRISM_EXPECTED_GPU_COUNT": "4", "PRISM_GPU_MODEL": "A800"}
+    assert validate_gpu_allocation(
+        plan, "dpo_ours_warmup", profile, environ=env,
+        torch_module=torch,
+    )["count"] == 4
+
+    env["PRISM_EXPECTED_GPU_COUNT"] = "1"
+    try:
+        validate_gpu_allocation(
+            plan, "dpo_ours_warmup", profile, environ=env,
+            torch_module=torch,
+        )
+    except RuntimeError as error:
+        assert "metadata" in str(error)
+    else:
+        raise AssertionError("GPU allocation mismatch must fail closed")
 
 
 def test_resumable_dispatch_submits_only_implemented_preflight(tmp_path):

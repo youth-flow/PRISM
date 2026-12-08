@@ -431,7 +431,8 @@ def _dispatch_request(packet, request, context, budget_transport, key, result_pa
                 error={"type": "http_error", "status": int(exc.code),
                        "retryable": retryable},
             )
-            _append_record(result_path, row);records.append(row)
+            _append_record(result_path, row)
+            records.append(row)
             if retryable:
                 continue
             raise RuntimeError("Nonretryable API response; no further request was sent") from exc
@@ -440,14 +441,16 @@ def _dispatch_request(packet, request, context, budget_transport, key, result_pa
                 packet, request, bound, attempt, call.receipt,
                 error={"type": "billing_uncertain_transport_failure", "retryable": False},
             )
-            _append_record(result_path, row);records.append(row)
+            _append_record(result_path, row)
+            records.append(row)
             raise RuntimeError("Transport outcome is billing-uncertain; no automatic retry") from exc
         except Exception as exc:
             row = _result_record(
                 packet, request, bound, attempt, call.receipt,
                 error={"type": "dispatch_or_settlement_failure", "retryable": False},
             )
-            _append_record(result_path, row);records.append(row)
+            _append_record(result_path, row)
+            records.append(row)
             raise RuntimeError("Dispatch/settlement failed; inspect the USD ledger") from exc
         strict = request.get("strict_binary") is True
         try:
@@ -458,13 +461,15 @@ def _dispatch_request(packet, request, context, budget_transport, key, result_pa
                 provider_request_id=provider_request_id,
                 error={"type": "malformed_response", "retryable": True},
             )
-            _append_record(result_path, row);records.append(row)
+            _append_record(result_path, row)
+            records.append(row)
             continue
         row = _result_record(
             packet, request, bound, attempt, call.receipt, outcome=outcome,
             response=response, provider_request_id=provider_request_id,
         )
-        _append_record(result_path, row);records.append(row)
+        _append_record(result_path, row)
+        records.append(row)
         return outcome
     raise RuntimeError(f"Request exhausted its {MAX_ATTEMPTS} budgeted attempts")
 

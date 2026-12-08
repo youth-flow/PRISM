@@ -9,7 +9,6 @@ compute jobs.
 
 from copy import deepcopy
 import hashlib
-import json
 from pathlib import Path, PurePosixPath
 import re
 import shlex
@@ -67,7 +66,8 @@ def validate_profile(profile):
         raise ValueError("gpu_gres_base must be gpu or gpu:TYPE without a count")
     for key in (
         "source_dir", "container_source_dir", "run_dir", "logs_dir",
-        "job_work_dir", "hf_cache_dir", "runtime_cache_dir", "image_path",
+        "job_work_dir", "hf_cache_dir", "source_manifest_path",
+        "runtime_cache_dir", "image_path",
         "plan_path", "profile_path", "authorization_path", "config_path",
         "container_runtime_executable", "bash_executable",
         "sha256sum_executable", "sbatch_executable",
@@ -82,6 +82,9 @@ def validate_profile(profile):
     for key in ("plan_path", "profile_path", "authorization_path", "config_path"):
         if not PurePosixPath(profile[key]).is_relative_to(run_dir):
             raise ValueError(f"{key} must stay inside the read-write run_dir mount")
+    if not PurePosixPath(profile["source_manifest_path"]).is_relative_to(
+            PurePosixPath(profile["hf_cache_dir"])):
+        raise ValueError("source_manifest_path must stay inside hf_cache_dir")
     if profile.get("container_runtime_kind") not in {"apptainer", "singularity"}:
         raise ValueError("container_runtime_kind must be apptainer or singularity")
     if (profile.get("container_python") != "python"
@@ -103,7 +106,7 @@ def validate_profile(profile):
 
 def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
                  source_dir, container_source_dir, run_dir, logs_dir,
-                 job_work_dir, hf_cache_dir, runtime_cache_dir,
+                 job_work_dir, hf_cache_dir, source_manifest_path, runtime_cache_dir,
                  image_path, image_sha256, plan_path, authorization_path,
                  profile_path, config_path, container_runtime_kind,
                  container_runtime_executable, container_python,
@@ -117,6 +120,7 @@ def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
         "source_dir": source_dir, "container_source_dir": container_source_dir,
         "run_dir": run_dir, "logs_dir": logs_dir,
         "job_work_dir": job_work_dir, "hf_cache_dir": hf_cache_dir,
+        "source_manifest_path": source_manifest_path,
         "runtime_cache_dir": runtime_cache_dir,
         "image_path": image_path, "image_sha256": image_sha256,
         "plan_path": plan_path, "profile_path": profile_path,
@@ -155,6 +159,45 @@ def _stage_spec(plan, stage):
     return matches[0]
 
 
+def validate_gpu_allocation(plan, stage, profile, *, environ=None,
+                            torch_module=None):
+    """Fail before model loading if Slurm exposed the wrong GPU allocation."""
+    spec = _stage_spec(plan, stage)
+    resource = spec["resource"]
+    expected_count = (
+        resource.get("gpus_per_task", 0)
+        if resource["class"] == "gpu_array" else resource.get("gpus", 0)
+    )
+    if expected_count == 0:
+        return {"count": 0, "models": []}
+    source = __import__("os").environ if environ is None else environ
+    advertised = source.get("PRISM_EXPECTED_GPU_COUNT")
+    advertised_model = source.get("PRISM_GPU_MODEL")
+    if (advertised != str(expected_count)
+            or advertised_model != profile["expected_gpu_model"]):
+        raise RuntimeError("Container GPU allocation metadata is absent or changed")
+    if torch_module is None:
+        import torch as torch_module
+    if (not torch_module.cuda.is_available()
+            or torch_module.cuda.device_count() != expected_count):
+        raise RuntimeError(
+            f"Expected exactly {expected_count} visible CUDA device(s)"
+        )
+    expected_model = re.sub(
+        r"[^a-z0-9]", "", profile["expected_gpu_model"].lower(),
+    )
+    models = [torch_module.cuda.get_device_name(index)
+              for index in range(expected_count)]
+    if (not expected_model
+            or any(expected_model not in re.sub(
+                r"[^a-z0-9]", "", model.lower(),
+            ) for model in models)):
+        raise RuntimeError(
+            "Visible CUDA model differs from the frozen Saltcity profile"
+        )
+    return {"count": expected_count, "models": models}
+
+
 def _runtime_argv(plan, spec, profile, authorization_token):
     common = [
         "-m", "prism.graph_dpo", "stage",
@@ -164,6 +207,7 @@ def _runtime_argv(plan, spec, profile, authorization_token):
         "--authorization", profile["authorization_path"],
         "--authorization-token", authorization_token,
         "--confirm-plan-sha256", plan["plan_sha256"], "--execute",
+        "--receipts-dir", str(PurePosixPath(plan["run_root"]) / "receipts"),
     ]
     resource = spec["resource"]
     if resource["class"] == "gpu_distributed":
@@ -184,7 +228,8 @@ def _container_wrapper(spec, profile, payload):
     gpu_count = (resource.get("gpus_per_task", 0)
                  if resource["class"] == "gpu_array" else resource.get("gpus", 0))
     cpus = resource["cpus_per_task"]
-    threads = cpus // max(1, gpu_count)
+    workers = resource.get("workers", 1) if not gpu_count else gpu_count
+    threads = max(1, cpus // max(1, workers))
     jobroot = f"{profile['job_work_dir']}/${{SLURM_JOB_ID:?}}"
     source = profile["source_dir"]
     container_source = profile["container_source_dir"]
@@ -202,6 +247,7 @@ def _container_wrapper(spec, profile, payload):
         "--pwd", container_source,
         "--env", "HOME=/prism-home", "--env", "XDG_CACHE_HOME=/prism-home/.cache",
         "--env", f"PYTHONPATH={container_source}/src", "--env", "HF_HOME=/hf",
+        "--env", "HF_HUB_CACHE=/hf",
         "--env", "TMPDIR=/prism-tmp", "--env", "HF_HUB_OFFLINE=1",
         "--env", "TRANSFORMERS_OFFLINE=1", "--env", "TOKENIZERS_PARALLELISM=false",
         "--env", f"OMP_NUM_THREADS={threads}",

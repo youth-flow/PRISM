@@ -43,8 +43,14 @@ Prompt 使用固定 seed 11；排除旧 Reward-dev、PPO-dev、final-eval 上下
 chosen/rejected 冲突和超长 prompt。评价 prompt 从 HH test 单独冻结，训练/评价上下文严格不相交。
 
 候选回答仅由 \(\pi_0\) 生成一次：temperature 1、top-p 1、top-k 0、最多 512 个新 token。
+生成 seed 明确冻结为
+`11 + global_prompt_index * 6 + candidate_index`，协议名为
+`global_prompt_index_times_k_plus_candidate_v1`；分片数或调度顺序不得改变任一候选的 seed。
 必须保存 token、文本、sequence log-prob、生成 seed、模型 revision 和 SHA-256 manifest。
 ours 得到 pilot 后也不得刷新、追加或替换候选池。
+为避免重复占用 GPU，\(\pi_0\) rollout 在生成每条候选后立即保存同一次固定模型的
+last-token hidden state 与 sequence log-prob；WillMa 只复用这些冻结前向产物，不再另跑
+一遍 \(\pi_0\) forward。pilot forward 仍在 warmup checkpoint 产生后单独执行。
 
 ## 3. 等预算与 ours 的 warmup 语义
 
@@ -200,6 +206,15 @@ API runner 在累计估算费用达到 108 USD 时停止发新请求，在任何
 pilot+main observation、每个最多三次判断、输入按 3,584 tokens、输出按 512 tokens 计，
 一轮最坏上界约 30.2 USD；即使把三次 transport/schema attempts 全按已计费重复估算也约
 90.6 USD，低于 108/120 USD 两道闸门。
+
+### 7.3 本地导入与 receipt 封存
+
+Saltcity dispatcher 永远不提交 `pilot_label_import` 或 `main_label_import`；这两个阶段必须在
+本地拿到完整 append-only `results.jsonl` 后，使用专用命令
+`python -m prism.graph_dpo seal-manual-import ... --execute` 封存。命令重新验证 immutable
+packet、全部 AB/BA/裁决结果、二元 labels、plan authorization 和前置 stage receipts，随后才写
+对应的 DAG receipt。普通 `stage --execute` 仍拒绝任何 `offline_import`，因此不会把 API
+凭证或手工结果导入误当成集群作业。
 
 ## 8. 等训练量 LoRA-DPO 配方
 

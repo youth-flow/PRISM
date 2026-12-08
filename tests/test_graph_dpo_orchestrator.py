@@ -43,7 +43,7 @@ def test_plan_freezes_32_shards_and_saltcity_launchers():
         "direct_preferences_per_arm": 9216,
     }
     for name in (
-        "candidate_rollout_shards", "pi0_forward_shards",
+        "candidate_rollout_shards",
         "pilot_forward_shards", *[f"evaluation_generate_{run}"
                                    for run in EVALUATION_RUNS],
     ):
@@ -56,8 +56,14 @@ def test_plan_freezes_32_shards_and_saltcity_launchers():
         }
 
     assert tuple(plan["dpo_stages"]) == DPO_STAGES
-    assert plan["runtime_coverage"]["implemented"] == ["preflight"]
-    assert set(DPO_STAGES) <= set(plan["runtime_coverage"]["missing_adapters"])
+    assert {
+        "preflight", "prompt_pool_prepare", "candidate_rollout_shards",
+        "candidate_pool_merge", "warmup_manifest", "pilot_label_export",
+        "pilot_forward_shards", "pilot_forward_merge", "graph_design_solve",
+        "willma_design_solve", "mixed_size_manifests", "main_label_export",
+    } <= set(plan["runtime_coverage"]["implemented"])
+    assert set(DPO_STAGES) <= set(plan["runtime_coverage"]["implemented"])
+    assert set(DPO_STAGES).isdisjoint(plan["runtime_coverage"]["missing_adapters"])
     for name in DPO_STAGES:
         resource = stages[name]["resource"]
         assert resource["gpus"] == 4
@@ -73,9 +79,9 @@ def test_dag_separates_adaptive_and_direct_training_paths():
     plan = build_plan(load_config(CONFIG))
     stages = _stages(plan)
 
-    assert stages["willma_design_solve"]["dependencies"] == ["pi0_forward_merge"]
+    assert stages["willma_design_solve"]["dependencies"] == ["candidate_pool_merge"]
     assert stages["graph_design_solve"]["dependencies"] == [
-        "pi0_forward_merge", "pilot_forward_merge",
+        "candidate_pool_merge", "pilot_forward_merge",
     ]
     assert stages["mixed_size_manifests"]["dependencies"] == [
         "candidate_pool_merge", "graph_design_solve", "willma_design_solve",
@@ -120,8 +126,16 @@ def test_hash_bound_receipts_unlock_only_dependency_ready_stages():
     )
     receipts = {"preflight": preflight}
     assert ready_stages(plan, receipts) == [
-        "candidate_rollout_shards", "evaluation_contract_import",
+        "prompt_pool_prepare", "evaluation_contract_import",
     ]
+
+    prompts = make_stage_receipt(
+        plan, "prompt_pool_prepare", receipts,
+        input_sha256={"sources.json": SHA},
+        output_sha256={"data/prompts/receipt.json": "3" * 64},
+    )
+    receipts["prompt_pool_prepare"] = prompts
+    assert "candidate_rollout_shards" in ready_stages(plan, receipts)
 
     rollout = make_stage_receipt(
         plan, "candidate_rollout_shards", receipts,
@@ -132,7 +146,7 @@ def test_hash_bound_receipts_unlock_only_dependency_ready_stages():
     assert "candidate_pool_merge" in ready_stages(plan, receipts)
     validate_stage_receipt(
         plan, rollout, expected_stage="candidate_rollout_shards",
-        completed_receipts={"preflight": preflight},
+        completed_receipts={"preflight": preflight, "prompt_pool_prepare": prompts},
     )
 
     mutated = deepcopy(rollout)
@@ -155,7 +169,7 @@ def test_stage_admission_is_fail_closed_even_when_ready():
         stage_admission(plan, "preflight", {}, execute=True)
 
     authorization = make_execution_authorization(
-        plan, stages=["preflight", "candidate_rollout_shards"],
+        plan, stages=["preflight", "prompt_pool_prepare"],
         scopes=["stage_execute"],
         authority_note="User explicitly authorized the new graph experiment",
         nonce="unit-test-nonce-0001",
@@ -166,15 +180,18 @@ def test_stage_admission_is_fail_closed_even_when_ready():
         confirm_plan_sha256=plan["plan_sha256"],
     )
     assert admitted["execution_authorized"] is True
-    with pytest.raises(NotImplementedError, match="adapter"):
-        stage_admission(
-            plan, "candidate_rollout_shards", {"preflight": make_stage_receipt(
-                plan, "preflight", {}, input_sha256={},
-                output_sha256={"contracts/preflight.json": SHA},
-            )}, execute=True, authorization=authorization,
-            authorization_token=authorization["authorization_sha256"],
-            confirm_plan_sha256=plan["plan_sha256"],
-        )
+    preflight = make_stage_receipt(
+        plan, "preflight", {}, input_sha256={},
+        output_sha256={"contracts/preflight.json": SHA},
+    )
+    prompt_admission = stage_admission(
+        plan, "prompt_pool_prepare", {"preflight": preflight}, execute=True,
+        authorization=authorization,
+        authorization_token=authorization["authorization_sha256"],
+        confirm_plan_sha256=plan["plan_sha256"],
+    )
+    assert prompt_admission["execution_supported"] is True
+    assert prompt_admission["execution_authorized"] is True
 
 
 def test_cli_writes_plan_and_rejects_execute(tmp_path, capsys):

@@ -185,14 +185,30 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
         available_components=("config_validation", "plan_hash_validation", "receipt_sealing"),
     )
     _add(
-        stages, "candidate_rollout_shards", phase="candidate_pool",
+        stages, "prompt_pool_prepare", phase="candidate_pool",
         dependencies=("preflight",),
+        resource=_cpu(cpus=8, memory_gib=12, hours=4),
+        outputs=[
+            _file(f"{root}/data/prompts/prompts.jsonl",
+                  content="1024 label-blind HH train contexts, 256 per subset"),
+            _file(f"{root}/data/prompts/manifest.json",
+                  content="source hashes, tokenizer gate, exclusions and exact prompt IDs"),
+        ],
+        purpose="Prepare the balanced train-only prompt pool from pinned offline HH sources.",
+        executor_status="available",
+        available_components=("hh_label_blind_parser", "balanced_sha256_rank", "immutable_receipt"),
+    )
+    _add(
+        stages, "candidate_rollout_shards", phase="candidate_pool",
+        dependencies=("prompt_pool_prepare",),
         resource=_gpu_array(shards=shards, parallelism=array_parallelism,
                             hours=12, purpose="reference-policy fixed-pool rollout"),
         outputs=[_shard_set(
             f"{root}/candidate_pool/shards/part-{{index:05d}}-of-{shards:05d}",
             shards, ".jsonl", content="32 prompts x 6 candidates from pinned pi_0")],
         purpose="Generate the candidate pool once from pi_0 in 32 disjoint prompt shards.",
+        executor_status="available",
+        available_components=("pinned_pi0_rollout", "pi0_feature_and_logp", "array_receipt_fanin"),
     )
     _add(
         stages, "candidate_pool_merge", phase="candidate_pool",
@@ -206,29 +222,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
         ],
         purpose="Verify exact prompt coverage, canonical order and immutable shard hashes.",
         action="fan_in",
-    )
-    _add(
-        stages, "pi0_forward_shards", phase="direct_design",
-        dependencies=("candidate_pool_merge",),
-        resource=_gpu_array(shards=shards, parallelism=array_parallelism,
-                            hours=8, purpose="pi_0 WillMa forward"),
-        outputs=[_shard_set(
-            f"{root}/forward/pi0/shards/part-{{index:05d}}-of-{shards:05d}",
-            shards, ".npz",
-            content="sequence log-probabilities and last-token hidden states")],
-        purpose="Run the pinned start policy only; these features belong to WillMa and graph utilities.",
-    )
-    _add(
-        stages, "pi0_forward_merge", phase="direct_design",
-        dependencies=("pi0_forward_shards",),
-        resource=_cpu(cpus=8, memory_gib=24, hours=4),
-        outputs=[
-            _file(f"{root}/forward/pi0/pool.npz",
-                  content="M x k logps and M x k x d last-token features"),
-            _file(f"{root}/forward/pi0/manifest.json",
-                  content="shape, order, dtype and shard-hash audit"),
-        ],
-        purpose="Merge and validate the 32 pi_0 forward shards.", action="fan_in",
+        executor_status="available",
+        available_components=("exact_shard_coverage", "pi0_forward_reuse", "immutable_pool"),
     )
     _add(
         stages, "warmup_manifest", phase="pilot",
@@ -237,32 +232,34 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
         outputs=[_file(f"{root}/selection/pilot/warmup_manifest.json",
                        content="one uniform edge per prompt, n1=1024, returned to pool")],
         purpose="Freeze the domain-separated per-prompt uniform warmup selection.",
+        executor_status="available",
+        available_components=("uniform_per_prompt_gumbel", "api_prompt_records"),
     )
     _add(
         stages, "pilot_label_export", phase="pilot",
         dependencies=("warmup_manifest",),
         resource=_cpu(cpus=4, memory_gib=6, hours=1),
         outputs=[
-            _file(f"{root}/labels/pilot/requests.jsonl",
-                  content="method-blind AB/BA requests without credentials"),
-            _file(f"{root}/labels/pilot/export_manifest.json",
-                  content="request hashes, candidate-pool hash and cost envelope"),
+            _file(f"{root}/labels/pilot/packet.json",
+                  content="immutable method-blind AB/BA packet without credentials"),
         ],
         purpose="Export offline pilot label requests; this stage performs no network calls.",
         action="offline_export",
+        executor_status="available",
+        available_components=("immutable_api_packet_export", "no_network"),
     )
     _add(
         stages, "pilot_label_import", phase="pilot",
         dependencies=("pilot_label_export",), resource=_manual_import(),
         outputs=[
-            _file(f"{root}/labels/pilot/ledger.jsonl",
+            _file(f"{root}/labels/pilot/labels.json",
                   content="validated binary pilot labels and source response hashes"),
-            _file(f"{root}/labels/pilot/import_manifest.json",
-                  content="complete request coverage and adjudication audit"),
         ],
         purpose="Validate externally obtained responses; never dispatch from the cluster.",
         action="offline_import",
         external_gate="rotated key, separately run local dispatcher, and complete response bundle",
+        executor_status="available",
+        available_components=("complete_result_validation", "binary_label_import", "manual_receipt_sealing"),
     )
     _add(
         stages, "dpo_ours_warmup", phase="training",
@@ -274,6 +271,11 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="1024 examples x 2 exposures, optimizer steps [0,32)")],
         purpose="Train only the adaptive warmup and preserve the full resumable step-32 state.",
         run="ours_warmup",
+        executor_status="available",
+        available_components=(
+            "immutable_trl_dataset", "offline_pi0_and_reference",
+            "lora_dpo_torchrun", "full_step32_checkpoint",
+        ),
     )
     _add(
         stages, "pilot_forward_shards", phase="adaptive_design",
@@ -284,6 +286,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
             f"{root}/forward/pilot/shards/part-{{index:05d}}-of-{shards:05d}",
             shards, ".npz", content="pilot sequence log-probabilities over fixed candidates")],
         purpose="Forward the fixed candidate pool through the step-32 pilot policy.",
+        executor_status="available",
+        available_components=("checkpoint_tree_verification", "pilot_sequence_logp", "array_receipt_fanin"),
     )
     _add(
         stages, "pilot_forward_merge", phase="adaptive_design",
@@ -296,10 +300,12 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="shape, order, dtype and checkpoint-hash audit"),
         ],
         purpose="Merge and validate all pilot forward shards.", action="fan_in",
+        executor_status="available",
+        available_components=("exact_shard_coverage", "checkpoint_hash_binding"),
     )
     _add(
         stages, "graph_design_solve", phase="adaptive_design",
-        dependencies=("pi0_forward_merge", "pilot_forward_merge"),
+        dependencies=("candidate_pool_merge", "pilot_forward_merge"),
         resource=_cpu(cpus=32, memory_gib=48, hours=12, workers=32),
         outputs=[
             _file(f"{root}/design/pilot_graph.npz",
@@ -308,10 +314,12 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="coverage, convergence and objective audit"),
         ],
         purpose="Solve independent prompt graph subproblems, then apply the global square-root allocation.",
+        executor_status="available",
+        available_components=("parallel_local_graph_fw", "sqrt_prompt_allocation"),
     )
     _add(
         stages, "willma_design_solve", phase="direct_design",
-        dependencies=("pi0_forward_merge",),
+        dependencies=("candidate_pool_merge",),
         resource=_cpu(cpus=32, memory_gib=48, hours=12, workers=1),
         outputs=[
             _file(f"{root}/design/han_goyal_ma_v2_global.npz",
@@ -320,6 +328,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="preprocessing and Frank-Wolfe convergence audit"),
         ],
         purpose="Fit and solve the direct WillMa loglinear/PCA design from pi_0 only.",
+        executor_status="available",
+        available_components=("pca_loglinear_proxy", "global_frank_wolfe"),
     )
     _add(
         stages, "mixed_size_manifests", phase="main_selection",
@@ -336,32 +346,34 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="N=9216 uniform direct manifest"),
         ],
         purpose="Freeze the mixed-size common-Gumbel sample without excluding warmup edges.",
+        executor_status="available",
+        available_components=("mixed_size_common_gumbel", "main_union_deduplication"),
     )
     _add(
         stages, "main_label_export", phase="main_labels",
         dependencies=("mixed_size_manifests",),
         resource=_cpu(cpus=8, memory_gib=12, hours=2),
         outputs=[
-            _file(f"{root}/labels/main/requests.jsonl",
-                  content="deduplicated method-blind main-union AB/BA requests"),
-            _file(f"{root}/labels/main/export_manifest.json",
-                  content="per-arm references, union hashes and cost envelope"),
+            _file(f"{root}/labels/main/packet.json",
+                  content="deduplicated immutable method-blind main-union packet"),
         ],
         purpose="Export the deduplicated main label union; this stage performs no network calls.",
         action="offline_export",
+        executor_status="available",
+        available_components=("immutable_api_packet_export", "cross_arm_union", "no_network"),
     )
     _add(
         stages, "main_label_import", phase="main_labels",
         dependencies=("main_label_export",), resource=_manual_import(),
         outputs=[
-            _file(f"{root}/labels/main/ledger.jsonl",
-                  content="validated shared main labels and response hashes"),
-            _file(f"{root}/labels/main/import_manifest.json",
-                  content="union coverage, per-arm projections and adjudication audit"),
+            _file(f"{root}/labels/main/labels.json",
+                  content="validated shared main labels, union coverage and adjudication audit"),
         ],
         purpose="Import externally obtained main responses without any cluster credential.",
         action="offline_import",
         external_gate="rotated key, separately run local dispatcher, and complete response bundle",
+        executor_status="available",
+        available_components=("complete_result_validation", "shared_label_import", "manual_receipt_sealing"),
     )
     _add(
         stages, "dpo_ours_continuation", phase="training",
@@ -374,6 +386,11 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="8192 examples x 2 exposures, resumed optimizer steps [32,288)")],
         purpose="Resume the exact warmup optimizer/scheduler/RNG state and train n2 only.",
         run="ours_continuation",
+        executor_status="available",
+        available_components=(
+            "immutable_trl_dataset", "full_checkpoint_resume",
+            "optimizer_scheduler_rng_continuation", "final_lora_adapter",
+        ),
     )
     _add(
         stages, "dpo_willma_direct", phase="training",
@@ -385,6 +402,11 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="9216 examples x 2 exposures, optimizer steps [0,288)")],
         purpose="Train the WillMa baseline directly from pi_0 with a fresh adapter.",
         run="han_goyal_ma_v2_global",
+        executor_status="available",
+        available_components=(
+            "immutable_trl_dataset", "offline_pi0_and_reference",
+            "fresh_lora_dpo_torchrun", "final_lora_adapter",
+        ),
     )
     _add(
         stages, "dpo_uniform_direct", phase="training",
@@ -396,6 +418,11 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
                   content="9216 examples x 2 exposures, optimizer steps [0,288)")],
         purpose="Train the uniform baseline directly from pi_0 with a fresh adapter.",
         run="uniform_global",
+        executor_status="available",
+        available_components=(
+            "immutable_trl_dataset", "offline_pi0_and_reference",
+            "fresh_lora_dpo_torchrun", "final_lora_adapter",
+        ),
     )
     _add(
         stages, "evaluation_contract_import", phase="evaluation",

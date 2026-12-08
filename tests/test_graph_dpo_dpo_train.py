@@ -1,10 +1,13 @@
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
+from types import ModuleType
 
 import pytest
 import yaml
 
+from prism.io import digest
 from prism.graph_dpo.dpo_train import (
     DIRECT_METHODS,
     OURS_CONTINUATION,
@@ -16,8 +19,10 @@ from prism.graph_dpo.dpo_train import (
     direct_contract,
     dpo_recipe,
     finalize_trained_adapter,
+    instantiate_runtime_configs,
     phase2_contract,
     pilot_contract,
+    train_bound_run,
     validate_trainer_bindings,
     validate_dpo_execution_authorization,
     validate_warmup_checkpoint,
@@ -116,6 +121,51 @@ def test_all_arms_have_equal_labels_exposures_and_optimizer_steps(tmp_path):
         assert recipe["reset_optimizer"] is recipe["reset_scheduler"] is False
     assert warmup["final_adapter_save"] is None
     assert continuation["final_adapter_save"] == adapter_save_contract(tmp_path / OURS_CONTINUATION)
+
+
+def test_pinned_trl_0152_runtime_arguments_without_loading_a_model(
+        tmp_path, monkeypatch):
+    captured = {}
+    trl = ModuleType("trl")
+    trl.__version__ = "0.15.2"
+
+    class DPOConfig:
+        def __init__(self, **kwargs):
+            captured["dpo"] = kwargs
+            self.__dict__.update(kwargs)
+
+    trl.DPOConfig = DPOConfig
+    peft = ModuleType("peft")
+    peft.__version__ = "0.15.2"
+
+    class LoraConfig:
+        def __init__(self, **kwargs):
+            captured["lora"] = kwargs
+            self.__dict__.update(kwargs)
+
+    peft.LoraConfig = LoraConfig
+    monkeypatch.setitem(sys.modules, "trl", trl)
+    monkeypatch.setitem(sys.modules, "peft", peft)
+
+    args, lora, recipe = instantiate_runtime_configs(
+        config(), OURS_WARMUP, tmp_path / "warmup",
+    )
+    assert isinstance(args, DPOConfig) and isinstance(lora, LoraConfig)
+    assert captured["dpo"] == recipe["dpo_config_kwargs"]
+    expected_dpo = {
+        "beta": 0.1, "loss_type": "sigmoid", "label_smoothing": 0.0,
+        "max_prompt_length": 2048, "max_completion_length": 512,
+        "max_length": 2560, "force_use_ref_model": True,
+        "reference_free": False, "sync_ref_model": False,
+        "save_strategy": "steps", "save_steps": 32,
+        "save_only_model": False, "remove_unused_columns": False,
+    }
+    assert {key: captured["dpo"][key] for key in expected_dpo} == expected_dpo
+    assert captured["lora"] == {
+        "r": 16, "lora_alpha": 32, "lora_dropout": 0.05,
+        "target_modules": "all-linear", "task_type": "CAUSAL_LM",
+        "bias": "none",
+    }
 
 
 def test_sealed_contracts_prove_equal_per_arm_budgets():
@@ -265,6 +315,70 @@ def test_external_authorization_activates_without_mutating_frozen_config():
     assert c["execution"]["allow_training"] is False
 
 
+def test_trl_0152_constructor_uses_processing_class_and_step32_callback(
+        tmp_path, monkeypatch):
+    from prism.graph_dpo.orchestrator import (
+        build_plan,
+        make_execution_authorization,
+    )
+
+    captured = {}
+    trl = ModuleType("trl")
+    trl.__version__ = "0.15.2"
+
+    class DPOTrainer:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    trl.DPOTrainer = DPOTrainer
+    transformers = ModuleType("transformers")
+
+    class TrainerCallback:
+        pass
+
+    transformers.TrainerCallback = TrainerCallback
+    monkeypatch.setitem(sys.modules, "trl", trl)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    c = config()
+    plan = build_plan(c)
+    authorization = make_execution_authorization(
+        plan, stages=["dpo_ours_warmup"], scopes=["stage_execute"],
+        authority_note="User explicitly authorized the new graph experiment",
+        nonce="dpo-trainer-semantics-0001",
+    )
+    contract = pilot_contract(
+        c, candidate_pool_sha256="1" * 64,
+        pilot_manifest_sha256="2" * 64,
+        pilot_label_ledger_sha256="3" * 64,
+    )
+    processing_class = object()
+    trainer = create_dpo_trainer(
+        c, OURS_WARMUP, execution_plan=plan,
+        execution_authorization=authorization,
+        authorization_token=authorization["authorization_sha256"],
+        confirm_plan_sha256=plan["plan_sha256"], contract=contract,
+        dataset_binding=dataset_binding(contract),
+        model=Model(), ref_model=Model(frozen=True),
+        args=args_for(c, OURS_WARMUP, tmp_path / "warmup"),
+        peft_config=Peft(), train_dataset=list(range(1024)),
+        processing_class=processing_class,
+    )
+    assert captured["processing_class"] is processing_class
+    assert "tokenizer" not in captured
+    assert len(captured["callbacks"]) == 1
+    control = SimpleNamespace(should_training_stop=False)
+    captured["callbacks"][0].on_step_end(
+        None, SimpleNamespace(global_step=31), control,
+    )
+    assert control.should_training_stop is False
+    captured["callbacks"][0].on_step_end(
+        None, SimpleNamespace(global_step=32), control,
+    )
+    assert control.should_training_stop is True
+    assert trainer.prism_optimizer_step_end == 32
+
+
 def test_final_adapter_is_saved_hashed_and_never_overwritten(tmp_path):
     class Trainer:
         def save_model(self, path):
@@ -278,6 +392,132 @@ def test_final_adapter_is_saved_hashed_and_never_overwritten(tmp_path):
     assert json.loads(Path(contract["receipt"]).read_text(encoding="utf-8")) == receipt
     with pytest.raises(FileExistsError, match="overwrite"):
         finalize_trained_adapter(Trainer(), contract)
+
+
+def test_warmup_training_publishes_full_step32_checkpoint_after_barriers(tmp_path):
+    output = tmp_path / "warmup"
+    output.mkdir()
+
+    class Accelerator:
+        barriers = 0
+
+        def wait_for_everyone(self):
+            self.barriers += 1
+
+    class Trainer:
+        prism_training_contract_sha256 = "1" * 64
+        prism_run = OURS_WARMUP
+        prism_optimizer_step_end = 32
+        prism_resume_from_checkpoint = None
+        args = SimpleNamespace(output_dir=str(output))
+        state = SimpleNamespace(global_step=32)
+        accelerator = Accelerator()
+
+        def train(self, **kwargs):
+            assert kwargs == {"resume_from_checkpoint": None}
+            make_warmup_checkpoint(output / "checkpoint-32")
+            return SimpleNamespace(metrics={"loss": 1.0})
+
+        def is_world_process_zero(self):
+            return True
+
+    trainer = Trainer()
+    result = train_bound_run(trainer)
+    assert result["warmup_checkpoint"] == str(output / "checkpoint-32")
+    assert result["warmup_checkpoint_sha256"] == artifact_tree_sha256(
+        output / "checkpoint-32"
+    )
+    assert trainer.accelerator.barriers == 2
+
+
+def test_continuation_passes_exact_step32_resume_path_without_reset(tmp_path):
+    checkpoint = make_warmup_checkpoint(tmp_path / "checkpoint-32")
+    output = tmp_path / "continuation"
+    contract = adapter_save_contract(output)
+
+    class Accelerator:
+        barriers = 0
+
+        def wait_for_everyone(self):
+            self.barriers += 1
+
+    class Trainer:
+        prism_training_contract_sha256 = "1" * 64
+        prism_run = OURS_CONTINUATION
+        prism_optimizer_step_end = 288
+        prism_resume_from_checkpoint = str(checkpoint)
+        prism_final_adapter_save_contract = contract
+        args = SimpleNamespace(output_dir=str(output))
+        state = SimpleNamespace(global_step=288)
+        accelerator = Accelerator()
+
+        def train(self, **kwargs):
+            assert kwargs == {"resume_from_checkpoint": str(checkpoint)}
+            return SimpleNamespace(metrics={"loss": 0.5})
+
+        def is_world_process_zero(self):
+            return True
+
+        def save_model(self, path):
+            target = Path(path)
+            (target / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (target / "adapter_model.safetensors").write_bytes(b"weights")
+
+    trainer = Trainer()
+    result = train_bound_run(trainer)
+    assert result["adapter_receipt"]["tree_sha256"] == artifact_tree_sha256(
+        contract["directory"]
+    )
+    assert trainer.accelerator.barriers == 2
+
+
+def test_nonzero_rank_waits_and_reuses_rank_zero_adapter_receipt(tmp_path):
+    contract = adapter_save_contract(tmp_path / "run")
+    target = Path(contract["directory"])
+    target.mkdir(parents=True)
+    (target / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (target / "adapter_model.safetensors").write_bytes(b"weights")
+    receipt = {
+        "protocol": contract["protocol"], "directory": str(target),
+        "tree_sha256": artifact_tree_sha256(target),
+        "files": {
+            item.name: digest(item)
+            for item in sorted(target.iterdir())
+        },
+    }
+    Path(contract["receipt"]).write_text(json.dumps(receipt), encoding="utf-8")
+
+    class Accelerator:
+        def __init__(self):
+            self.barriers = 0
+
+        def wait_for_everyone(self):
+            self.barriers += 1
+
+    class Trainer:
+        prism_training_contract_sha256 = "1" * 64
+        prism_run = "uniform_global"
+        prism_optimizer_step_end = 288
+        prism_resume_from_checkpoint = None
+        prism_final_adapter_save_contract = contract
+        args = SimpleNamespace(output_dir=str(tmp_path / "run"))
+        state = SimpleNamespace(global_step=288)
+        accelerator = Accelerator()
+
+        def train(self, **kwargs):
+            assert kwargs == {"resume_from_checkpoint": None}
+            return SimpleNamespace(metrics={})
+
+        def is_world_process_zero(self):
+            return False
+
+        def save_model(self, path):
+            raise AssertionError("nonzero rank must never publish an adapter")
+
+    trainer = Trainer()
+    result = train_bound_run(trainer)
+    assert result["adapter_receipt"] == receipt
+    assert trainer.accelerator.barriers == 2
 
 
 @pytest.mark.parametrize("run", ["pilot", "phase2", "", None])

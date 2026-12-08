@@ -75,9 +75,12 @@ def validate(config):
         raise ValueError("Training prompts must exclude existing dev/evaluation prompts")
 
     pool = config["candidate_pool"]
-    for key in ("candidates_per_prompt", "response_tokens"):
+    for key in ("seed", "candidates_per_prompt", "response_tokens"):
         _integer(pool.get(key), f"candidate_pool.{key}")
     if (pool.get("generated_once_from") != "reference_policy"
+            or pool.get("seed") != 11
+            or pool.get("seed_protocol")
+               != "global_prompt_index_times_k_plus_candidate_v1"
             or pool.get("fixed_across_methods") is not True
             or pool.get("temperature") != 1.0
             or pool.get("top_p") != 1.0
