@@ -56,7 +56,7 @@ CONTINUATION_SOURCE = {
         "9445726cb1c584d0256df882b786836adba46a8c5f27fb6653a664e68a3e0231"
     ),
     "source_candidate_pool_internal_receipt_sha256": (
-        "bccdae82c1ea5f3346ebe65451983e1762df2646266de7c1c8cc508e6e061855"
+        "575d0972581e1f3ff5f21e2b3c34982787ad5f9f6bdccb73443656f0d1ba6493"
     ),
     "source_pool_sha256": (
         "15539ea0fc634efe9fe876ee6a1701e102459761ea65ccae067c406e584a8d22"

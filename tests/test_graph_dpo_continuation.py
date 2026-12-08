@@ -175,6 +175,9 @@ def test_committed_continuation_contract_pins_real_archive_and_occurrences():
     assert continuation["source_candidate_pool_dag_receipt_sha256"] == (
         "9445726cb1c584d0256df882b786836adba46a8c5f27fb6653a664e68a3e0231"
     )
+    assert continuation["source_candidate_pool_internal_receipt_sha256"] == (
+        "575d0972581e1f3ff5f21e2b3c34982787ad5f9f6bdccb73443656f0d1ba6493"
+    )
     if ARCHIVE_CONTROLS.is_dir():
         assert digest(ARCHIVE_CONTROLS / "plan.json") == continuation[
             "source_plan_file_sha256"
