@@ -13,6 +13,32 @@ from scipy.optimize import minimize_scalar
 from scipy.special import expit, logsumexp
 
 
+def implicit_dpo_utilities(pilot_sequence_logps, reference_sequence_logps, *, beta):
+    """Construct the only utility convention accepted by the graph oracle.
+
+    ``u[j, a]`` is beta times the sequence-log-probability ratio between the
+    shared pilot policy and the frozen start policy.  Keeping this conversion
+    next to the solver prevents callers from accidentally omitting beta or
+    applying it twice before :func:`solve_fixed_pool_graph_design` divides by
+    beta to recover the finite-pool policy logits.
+    """
+    pilot = np.asarray(pilot_sequence_logps, dtype=np.float64)
+    reference = np.asarray(reference_sequence_logps, dtype=np.float64)
+    if (pilot.ndim != 2 or min(pilot.shape) < 1
+            or reference.shape != pilot.shape
+            or not np.isfinite(pilot).all()
+            or not np.isfinite(reference).all()):
+        raise ValueError(
+            "pilot and reference sequence log-probs must be finite matrices "
+            "with the same nonempty (M,k) shape"
+        )
+    if pilot.shape[1] < 2:
+        raise ValueError("each prompt must have at least two candidates")
+    if type(beta) not in (int, float) or not math.isfinite(beta) or beta <= 0:
+        raise ValueError("beta must be finite and positive")
+    return float(beta) * (pilot - reference)
+
+
 def _inputs(utilities, beta, prompt_count):
     utilities = np.asarray(utilities, dtype=np.float64)
     if (utilities.ndim != 1 or len(utilities) < 2

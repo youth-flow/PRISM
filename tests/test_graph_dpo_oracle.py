@@ -1,11 +1,34 @@
 import numpy as np
+import pytest
 from itertools import combinations
 
 from prism.graph_dpo.graph_oracle import (
     allocate_prompt_mass,
+    implicit_dpo_utilities,
     solve_fixed_pool_graph_design,
     solve_prompt_graph,
 )
+
+
+def test_implicit_dpo_utilities_apply_beta_exactly_once():
+    pilot = np.array([[-2.0, -3.0, -5.0], [-1.5, -2.5, -4.0]])
+    reference = np.array([[-2.5, -2.0, -6.0], [-1.0, -3.5, -3.0]])
+    utility = implicit_dpo_utilities(pilot, reference, beta=0.1)
+    np.testing.assert_allclose(utility, 0.1 * (pilot - reference))
+
+    solved = solve_fixed_pool_graph_design(
+        utility, beta=0.1, max_iter=50, relative_gap=1e-5,
+    )
+    expected_probabilities = np.exp(pilot - reference)
+    expected_probabilities /= expected_probabilities.sum(axis=1, keepdims=True)
+    for actual, expected in zip(solved["local"], expected_probabilities):
+        np.testing.assert_allclose(actual["candidate_probabilities"], expected)
+
+
+@pytest.mark.parametrize("beta", [0, -0.1, np.nan])
+def test_implicit_dpo_utilities_reject_invalid_beta(beta):
+    with pytest.raises(ValueError):
+        implicit_dpo_utilities(np.zeros((1, 2)), np.zeros((1, 2)), beta=beta)
 
 
 def test_uniform_pilot_utilities_give_uniform_complete_graph_design():

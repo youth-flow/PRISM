@@ -39,7 +39,7 @@ def validate(config):
         raise ValueError("Expected the fixed-pool graph-DPO v1 protocol")
     required = (
         "execution", "model", "data", "candidate_pool", "budget", "methods",
-        "graph_design", "han_goyal_ma_v2", "labels", "dpo",
+        "uniform_design", "graph_design", "han_goyal_ma_v2", "labels", "dpo",
     )
     if any(not isinstance(config.get(section), dict) for section in required):
         raise ValueError("Graph-DPO configuration is missing a required section")
@@ -49,6 +49,8 @@ def validate(config):
         "mode": "plan_only",
         "allow_training": False,
         "allow_paid_api_calls": False,
+        "api_labeling_authorized_by_user": True,
+        "activation_blocker": "rotated_api_key_missing_from_environment",
     }:
         raise ValueError("The committed protocol must remain plan-only and API-disabled")
 
@@ -81,34 +83,53 @@ def validate(config):
             or pool.get("top_p") != 1.0
             or pool.get("top_k") != 0):
         raise ValueError("Candidate generation must use one shared untruncated reference rollout")
-    if data["prompt_count"] != 512 or pool["candidates_per_prompt"] != 8:
-        raise ValueError("This pilot freezes M=512 and k=8")
+    expected_edges = data["prompt_count"] * pool["candidates_per_prompt"] * (
+        pool["candidates_per_prompt"] - 1) // 2
+    if (data["prompt_count"] != 1024 or data["prompts_per_subset"] != 256
+            or pool["candidates_per_prompt"] != 6
+            or pool.get("candidate_edge_count") != expected_edges
+            or expected_edges != 15360):
+        raise ValueError("This pilot freezes M=1024, k=6, and 15,360 edges")
 
     budget = config["budget"]
     for key in ("total_preferences", "pilot_preferences", "acquisition_preferences"):
         _integer(budget.get(key), f"budget.{key}")
-    if budget["total_preferences"] != 8192:
-        raise ValueError("This pilot freezes N=8192")
+    if budget["total_preferences"] != 9216:
+        raise ValueError("This pilot freezes N=9216")
     if budget["pilot_preferences"] + budget["acquisition_preferences"] != budget["total_preferences"]:
         raise ValueError("n1+n2 must equal N")
-    if budget["pilot_preferences"] != 1024 or budget["acquisition_preferences"] != 7168:
-        raise ValueError("This pilot freezes n1=1024 and n2=7168")
-    if not math.isclose(budget.get("pilot_fraction", -1), 1 / 8, rel_tol=0, abs_tol=1e-15):
-        raise ValueError("The pilot fraction must be n1/N=1/8")
+    if (budget["pilot_preferences"] != 1024
+            or budget["acquisition_preferences"] != 8192
+            or budget.get("pilot_edges_per_prompt") != 1):
+        raise ValueError("This pilot freezes n1=1024 and n2=8192")
+    if not math.isclose(budget.get("pilot_fraction", -1), 1 / 9, rel_tol=0, abs_tol=1e-15):
+        raise ValueError("The pilot fraction must be n1/N=1/9")
     if (budget.get("pilot_role") != "shared_checkpoint_only"
             or budget.get("design_ignores_pilot_data") is not True
             or budget.get("pilot_edges_returned_to_pool") is not True
-            or budget.get("phase2_sampling_replacement") is not False):
+            or budget.get("phase2_sampling_replacement") is not False
+            or budget.get("phase2_same_gumbel_keys_across_methods") is not True
+            or budget.get("phase2_joint_sampling_protocol")
+               != "graph_dpo_three_arm_common_gumbel_v1"):
         raise ValueError("n1 may create the shared pilot but must not offset either design")
 
     methods = config["methods"]
-    if methods.get("names") != ["pilot_graph", "han_goyal_ma_v2_global"]:
-        raise ValueError("Expected exactly the two frozen acquisition methods")
+    if methods.get("names") != ["pilot_graph", "han_goyal_ma_v2_global", "uniform_global"]:
+        raise ValueError("Expected exactly the three frozen acquisition methods")
     if (methods.get("share_pilot_checkpoint") is not True
             or methods.get("only_acquisition_distribution_differs") is not True
             or methods.get("final_initialization") != "shared_pilot"
-            or methods.get("phase2_training_data") != "acquisition_only"):
-        raise ValueError("Both arms must differ only in phase-2 acquisition")
+            or methods.get("phase2_training_data") != "acquisition_only"
+            or methods.get("phase2_sampling_seed") != 11):
+        raise ValueError("All three arms must differ only in phase-2 acquisition")
+
+    uniform = config["uniform_design"]
+    if (uniform.get("distribution") != "global_uniform_all_edges"
+            or not math.isclose(uniform.get("edge_probability", -1), 1 / expected_edges,
+                                rel_tol=0, abs_tol=1e-18)
+            or uniform.get("sampling") != "weighted_without_replacement_gumbel_v1"
+            or uniform.get("same_gumbel_keys_as_other_methods") is not True):
+        raise ValueError("Uniform must be global over all edges with shared Gumbel keys")
 
     graph = config["graph_design"]
     for key in ("dpo_beta", "relative_gap", "coverage_tolerance"):
@@ -140,16 +161,73 @@ def validate(config):
         raise ValueError("Do not claim an exact reproduction without released implementation details")
 
     labels = config["labels"]
-    if (labels.get("provider") != "unresolved_offline_oracle"
-            or labels.get("paid_api") is not False
-            or labels.get("execution_blocked_until_checkpoint_is_bound") is not True):
-        raise ValueError("Execution must remain blocked until one offline label oracle is frozen")
+    if (labels.get("provider") != "openai_responses_preference_judge"
+            or labels.get("paid_api") is not True
+            or labels.get("api") != "responses"
+            or labels.get("base_url") != "https://api.openai.com/v1"
+            or labels.get("model") != "gpt-6-luna"
+            or labels.get("api_key_env") != "OPENAI_API_KEY"
+            or labels.get("reasoning_effort") != "medium"
+            or labels.get("service_tier") != "default"
+            or labels.get("conservative_max_input_tokens") != 3584
+            or labels.get("max_output_tokens") != 512
+            or labels.get("answer_orders") != ["AB", "BA"]
+            or labels.get("tie_allowed") is not True
+            or labels.get("single_tie_resolution") != "decisive_vote"
+            or labels.get("conflict_resolution") != "third_strict_binary_adjudication"
+            or labels.get("double_tie_resolution") != "third_strict_binary_adjudication"
+            or labels.get("third_adjudication_order") != "method_blind_edge_id_hash"
+            or labels.get("third_adjudication_tie_allowed") is not False
+            or labels.get("pilot_and_phase2_same_edge") != "independent_phase_observations"
+            or labels.get("phase2_cross_arm_same_edge") != "shared_label"
+            or labels.get("phase2_union_deduplicate") is not True
+            or labels.get("pilot_labeling_precedes_pilot_training") is not True
+            or labels.get("phase2_labeling_after_manifests_frozen") is not True
+            or labels.get("usd_soft_stop") != 108.0
+            or labels.get("usd_hard_cap") != 120.0
+            or labels.get("max_attempts") != 3
+            or labels.get("execution_blocked_until_rotated_key_is_in_environment") is not True):
+        raise ValueError("Use the frozen, budget-capped Luna API labeling protocol")
     dpo = config["dpo"]
-    if (dpo.get("policy_initialization") != "shared_pilot"
+    lora, batch = dpo.get("lora"), dpo.get("batch")
+    pilot, phase2 = dpo.get("pilot"), dpo.get("phase2")
+    if any(not isinstance(section, dict) for section in (lora, batch, pilot, phase2)):
+        raise ValueError("DPO requires LoRA, batch, pilot, and phase-2 sections")
+    if (dpo.get("objective") != "standard_binary_sigmoid_dpo"
+            or dpo.get("policy_initialization") != "shared_pilot"
             or dpo.get("reference_policy") != "fixed_start_model"
             or dpo.get("identical_optimizer_and_schedule_across_methods") is not True
-            or dpo.get("beta") != graph.get("dpo_beta")):
+            or dpo.get("final_adapter_save") != "explicit_no_overwrite_hashed_receipt"
+            or dpo.get("beta") != graph.get("dpo_beta")
+            or dpo.get("seed") != 11
+            or dpo.get("precision") != "bfloat16"
+            or dpo.get("max_prompt_tokens") != 2048
+            or dpo.get("max_response_tokens") != 512
+            or dpo.get("max_length") != 2560
+            or dpo.get("max_grad_norm") != 1.0):
         raise ValueError("DPO training must be identical across acquisition arms")
+    if lora != {"r": 16, "alpha": 32, "dropout": 0.05, "target_modules": "all-linear"}:
+        raise ValueError("Use the frozen LoRA adapter")
+    if batch != {
+        "num_gpus": 4,
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 8,
+        "effective_batch_size": 64,
+    }:
+        raise ValueError("Use the frozen four-GPU effective batch of 64")
+    if batch["num_gpus"] * batch["per_device_train_batch_size"] * batch["gradient_accumulation_steps"] != batch["effective_batch_size"]:
+        raise ValueError("DPO effective batch arithmetic is inconsistent")
+    if pilot != {
+        "optimizer": "adamw", "learning_rate": 5.0e-6, "epochs": 3,
+        "scheduler": "cosine", "warmup_ratio": 0.1,
+    }:
+        raise ValueError("Use the frozen pilot DPO schedule")
+    if phase2 != {
+        "optimizer": "adamw", "reset_optimizer": True,
+        "learning_rate": 3.0e-6, "epochs": 2,
+        "scheduler": "cosine", "warmup_ratio": 0.05,
+    }:
+        raise ValueError("Use the frozen phase-2 DPO schedule")
     return config
 
 

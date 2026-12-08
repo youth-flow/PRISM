@@ -4,6 +4,8 @@ execution:
   mode: plan_only
   allow_training: false
   allow_paid_api_calls: false
+  api_labeling_authorized_by_user: true
+  activation_blocker: rotated_api_key_missing_from_environment
 
 model:
   id: allenai/OLMo-2-0425-1B-SFT
@@ -14,14 +16,15 @@ data:
   revision: 09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa
   split: train
   subsets: [helpful-base, helpful-online, helpful-rejection-sampled, harmless-base]
-  prompts_per_subset: 128
-  prompt_count: 512
+  prompts_per_subset: 256
+  prompt_count: 1024
   split_seed: 11
   exclude_existing_dev_and_evaluation: true
 
 candidate_pool:
   generated_once_from: reference_policy
-  candidates_per_prompt: 8
+  candidates_per_prompt: 6
+  candidate_edge_count: 15360
   response_tokens: 512
   temperature: 1.0
   top_p: 1.0
@@ -29,21 +32,31 @@ candidate_pool:
   fixed_across_methods: true
 
 budget:
-  total_preferences: 8192
+  total_preferences: 9216
   pilot_preferences: 1024
-  acquisition_preferences: 7168
-  pilot_fraction: 0.125
+  acquisition_preferences: 8192
+  pilot_fraction: 0.1111111111111111
+  pilot_edges_per_prompt: 1
   pilot_role: shared_checkpoint_only
   design_ignores_pilot_data: true
   pilot_edges_returned_to_pool: true
   phase2_sampling_replacement: false
+  phase2_same_gumbel_keys_across_methods: true
+  phase2_joint_sampling_protocol: graph_dpo_three_arm_common_gumbel_v1
 
 methods:
-  names: [pilot_graph, han_goyal_ma_v2_global]
+  names: [pilot_graph, han_goyal_ma_v2_global, uniform_global]
   share_pilot_checkpoint: true
   only_acquisition_distribution_differs: true
   final_initialization: shared_pilot
   phase2_training_data: acquisition_only
+  phase2_sampling_seed: 11
+
+uniform_design:
+  distribution: global_uniform_all_edges
+  edge_probability: 0.00006510416666666667
+  sampling: weighted_without_replacement_gumbel_v1
+  same_gumbel_keys_as_other_methods: true
 
 graph_design:
   dpo_beta: 0.1
@@ -74,12 +87,66 @@ han_goyal_ma_v2:
   reproducibility_status: appendix_f_faithful_reimplementation_with_explicit_local_choices
 
 labels:
-  provider: unresolved_offline_oracle
-  paid_api: false
-  execution_blocked_until_checkpoint_is_bound: true
+  provider: openai_responses_preference_judge
+  paid_api: true
+  api: responses
+  base_url: https://api.openai.com/v1
+  model: gpt-6-luna
+  api_key_env: OPENAI_API_KEY
+  reasoning_effort: medium
+  service_tier: default
+  conservative_max_input_tokens: 3584
+  max_output_tokens: 512
+  answer_orders: [AB, BA]
+  tie_allowed: true
+  single_tie_resolution: decisive_vote
+  conflict_resolution: third_strict_binary_adjudication
+  double_tie_resolution: third_strict_binary_adjudication
+  third_adjudication_order: method_blind_edge_id_hash
+  third_adjudication_tie_allowed: false
+  pilot_and_phase2_same_edge: independent_phase_observations
+  phase2_cross_arm_same_edge: shared_label
+  phase2_union_deduplicate: true
+  pilot_labeling_precedes_pilot_training: true
+  phase2_labeling_after_manifests_frozen: true
+  usd_soft_stop: 108.0
+  usd_hard_cap: 120.0
+  max_attempts: 3
+  execution_blocked_until_rotated_key_is_in_environment: true
 
 dpo:
+  objective: standard_binary_sigmoid_dpo
   beta: 0.1
   policy_initialization: shared_pilot
   reference_policy: fixed_start_model
   identical_optimizer_and_schedule_across_methods: true
+  final_adapter_save: explicit_no_overwrite_hashed_receipt
+  seed: 11
+  precision: bfloat16
+  max_prompt_tokens: 2048
+  max_response_tokens: 512
+  max_length: 2560
+  max_grad_norm: 1.0
+  lora:
+    r: 16
+    alpha: 32
+    dropout: 0.05
+    target_modules: all-linear
+  batch:
+    num_gpus: 4
+    per_device_train_batch_size: 2
+    gradient_accumulation_steps: 8
+    effective_batch_size: 64
+  pilot:
+    optimizer: adamw
+    learning_rate: 5.0e-6
+    epochs: 3
+    scheduler: cosine
+    warmup_ratio: 0.1
+  phase2:
+    optimizer: adamw
+    reset_optimizer: true
+    learning_rate: 3.0e-6
+    epochs: 2
+    scheduler: cosine
+    warmup_ratio: 0.05
