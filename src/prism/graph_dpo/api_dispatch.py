@@ -6,12 +6,14 @@ credential or start a request unless :func:`dispatch_label_packet` receives
 ``BudgetTransport`` so every HTTP attempt is admitted, cached, and settled
 before its append-only result record is written.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from threading import Lock, RLock
 from urllib.error import HTTPError, URLError
 
 from prism.api_budget import (
@@ -49,6 +51,8 @@ RESULT_PROTOCOL = "graph_dpo_openai_label_result_v1"
 IMPORT_PROTOCOL = "graph_dpo_binary_label_import_v1"
 TIMEOUT_SECONDS = 180
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_RESULT_LOCKS = {}
+_RESULT_LOCKS_GUARD = Lock()
 
 
 class IncompleteLabelResults(RuntimeError):
@@ -307,14 +311,21 @@ def _validate_records_against_packet(packet, records):
             raise ValueError("Saved adjudication does not bind its frozen evidence and payload")
 
 
+def _result_lock(path):
+    key = os.path.normcase(str(Path(path).resolve()))
+    with _RESULT_LOCKS_GUARD:
+        return _RESULT_LOCKS.setdefault(key, RLock())
+
+
 def _append_record(path, record):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
-    with target.open("a", encoding="utf-8") as stream:
-        stream.write(encoded + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    with _result_lock(target):
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write(encoded + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def _validate_budget_records(budget, records):
@@ -534,12 +545,14 @@ def label_status(packet_path, result_path, ledger_path=None):
 
 def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=False,
                           expected_packet_id=None, environ=None, transport=None,
-                          timeout_seconds=TIMEOUT_SECONDS):
+                          timeout_seconds=TIMEOUT_SECONDS, workers=1):
     """Resume one packet, defaulting to a no-key, no-network inspection plan."""
     if type(execute) is not bool:
         raise TypeError("execute must be boolean")
     if type(timeout_seconds) is not int or timeout_seconds < 1:
         raise ValueError("timeout_seconds must be a positive integer")
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise ValueError("workers must be an integer in 1..16")
     packet = load_label_packet(packet_path)
     records = _load_result_records(result_path, packet)
     summary = {
@@ -551,6 +564,7 @@ def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=Fals
         "saved_result_records": len(records),
         "review_ceiling_usd": packet["profile"]["review_ceiling_usd"],
         "hard_cap_usd": packet["profile"]["hard_cap_usd"],
+        "workers": workers,
         "worst_case_usd": worst_case_cost_usd(
             len(packet["contexts"]),
             max_input_tokens=CONSERVATIVE_MAX_INPUT_TOKENS,
@@ -574,17 +588,24 @@ def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=Fals
     budget = create_budget(ledger_path)
     _validate_budget_records(budget, records)
     budget_transport = BudgetTransport(budget, PURPOSE, transport)
-    started = 0
-    for pair in _base_pairs(packet):
+    initial_count = len(records)
+    records_by_edge = {}
+    for row in records:
+        records_by_edge.setdefault(row["edge_id"], []).append(row)
+
+    def dispatch_edge(pair):
         context = _context_for(packet, pair[0]["edge_id"])
-        before = len(records)
+        # Packet validation guarantees one pair per edge, so workers never
+        # mutate the same in-memory list. SQLite serializes budget admission;
+        # append-only result publication remains one complete line per write.
+        edge_records = list(records_by_edge.get(pair[0]["edge_id"], ()))
         ab_outcome = _dispatch_request(
             packet, pair[0], context, budget_transport, key, result_path,
-            records, timeout_seconds,
+            edge_records, timeout_seconds,
         )
         ba_outcome = _dispatch_request(
             packet, pair[1], context, budget_transport, key, result_path,
-            records, timeout_seconds,
+            edge_records, timeout_seconds,
         )
         aggregate = aggregate_ab_ba(ab_outcome, ba_outcome)
         if aggregate["requires_adjudication"]:
@@ -593,11 +614,38 @@ def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=Fals
             )
             outcome = _dispatch_request(
                 packet, request, context, budget_transport, key, result_path,
-                records, timeout_seconds,
+                edge_records, timeout_seconds,
             )
             apply_strict_adjudication(aggregate, outcome, request=request)
-        started += len(records) - before
-    new_records = records[-started:] if started else []
+        return pair[0]["edge_id"]
+
+    pairs = _base_pairs(packet)
+    if workers == 1:
+        for pair in pairs:
+            dispatch_edge(pair)
+    else:
+        # Bound concurrency so an exceptional/uncertain response can leave at
+        # most ``workers`` already-started edges in flight. Unstarted futures
+        # are cancelled; the USD ledger makes every completed wire request
+        # replayable if its JSONL publication was interrupted.
+        executor = ThreadPoolExecutor(max_workers=workers)
+        futures = [executor.submit(dispatch_edge, pair) for pair in pairs]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
+
+    records = _load_result_records(result_path, packet)
+    started = len(records) - initial_count
+    if started < 0:
+        raise RuntimeError("Append-only result ledger lost saved records")
+    new_records = records[initial_count:]
     summary.update(
         network_calls_started=any(
             not row["budget_receipt"].get("replayed_response", False)

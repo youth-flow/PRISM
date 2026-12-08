@@ -1,4 +1,6 @@
 import json
+from threading import Lock
+import time
 
 import pytest
 
@@ -58,6 +60,29 @@ class FakeTransport:
 class NoCredentialRead(dict):
     def get(self, *args, **kwargs):  # pragma: no cover - assertion is the behavior
         raise AssertionError("dry-run inspected a credential mapping")
+
+
+class ConcurrentTransport:
+    def __init__(self):
+        self.lock = Lock()
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+
+    def __call__(self, url, payload, key, timeout):
+        with self.lock:
+            number = self.calls
+            self.calls += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            time.sleep(0.02)
+            data = json.loads(payload["input"][1]["content"])
+            preferred = "A" if data["response_A"].startswith("left") else "B"
+            return completed_response(preferred, number), f"concurrent-{number}"
+        finally:
+            with self.lock:
+                self.active -= 1
 
 
 def make_packet(tmp_path, phase="main"):
@@ -134,6 +159,40 @@ def test_dispatch_import_and_full_rerun_are_append_only_and_idempotent(tmp_path)
         },
         "adjudication_request_id": None,
     }]
+
+
+def test_parallel_dispatch_is_bounded_and_imports_every_edge(tmp_path):
+    records = {
+        index: {
+            "conversation": [{"role": "user", "content": f"prompt {index}"}],
+            "candidate_responses": {
+                0: f"left answer {index}", 1: f"right answer {index}",
+            },
+        }
+        for index in range(4)
+    }
+    packet_path = tmp_path / "parallel.packet.json"
+    packet = export_label_packet(
+        packet_path, pool_sha256=POOL_SHA, phase="main",
+        edges=[[index, 0, 1] for index in range(4)], prompt_records=records,
+    )
+    transport = ConcurrentTransport()
+    result_path = tmp_path / "parallel.results.jsonl"
+    summary = dispatch_label_packet(
+        packet_path, tmp_path / "parallel.sqlite", result_path,
+        execute=True, expected_packet_id=packet["packet_id"],
+        environ={API_KEY_ENV: "unit-test-secret"}, transport=transport,
+        workers=4,
+    )
+    assert summary["workers"] == 4
+    assert transport.calls == 8
+    assert transport.max_active >= 2
+    assert len(result_path.read_text(encoding="utf-8").splitlines()) == 8
+    imported = import_label_results(
+        packet_path, result_path, tmp_path / "parallel.labels.json",
+    )
+    assert [row["prompt_index"] for row in imported["labels"]] == list(range(4))
+    assert {row["canonical_left_label"] for row in imported["labels"]} == {1}
 
 
 def test_conflict_dispatches_one_evidence_bound_strict_adjudication(tmp_path):
