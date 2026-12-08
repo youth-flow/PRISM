@@ -1,9 +1,14 @@
+from copy import deepcopy
 from pathlib import Path
+
+import pytest
 from types import SimpleNamespace
 
 from prism.graph_dpo.config import load_config
+from prism.graph_dpo.evaluation_runtime import IFEVAL_INPUT_SHA256
 from prism.graph_dpo.orchestrator import (
     build_plan,
+    hash_json,
     make_execution_authorization,
 )
 from prism.graph_dpo.saltcity import (
@@ -12,6 +17,7 @@ from prism.graph_dpo.saltcity import (
     stage_command,
     submit_dispatch,
     validate_gpu_allocation,
+    validate_profile,
 )
 
 
@@ -35,6 +41,10 @@ def setup_contract():
         logs_dir="/storage/prism/logs", job_work_dir="/storage/prism/jobs",
         hf_cache_dir="/storage/prism/hf", runtime_cache_dir="/storage/prism/apptainer-cache",
         source_manifest_path="/storage/prism/hf/graph-dpo/source.manifest.json",
+        ifeval_input_path="/storage/prism/hf/ifeval/input.jsonl",
+        ifeval_official_source_path="/storage/prism/hf/ifeval/source",
+        ifeval_nltk_data_path="/storage/prism/hf/ifeval/nltk_data",
+        ifeval_assets_manifest_path="/storage/prism/hf/ifeval/assets.manifest.json",
         image_path="/storage/prism/images/runtime.sif", image_sha256="c" * 64,
         plan_path="/storage/prism/graph-v2/plan.json",
         profile_path="/storage/prism/graph-v2/profile.json",
@@ -45,7 +55,10 @@ def setup_contract():
         container_python="python", container_torchrun="torchrun",
         bash_executable="/usr/bin/bash", sha256sum_executable="/usr/bin/sha256sum",
         sbatch_executable="/usr/bin/sbatch", source_commit="a" * 40,
-        source_manifest_sha256="b" * 64, expected_gpu_model="A800",
+        source_manifest_sha256="b" * 64,
+        ifeval_input_sha256=IFEVAL_INPUT_SHA256,
+        ifeval_assets_manifest_sha256="d" * 64,
+        expected_gpu_model="A800",
     )
     return plan, authorization, profile
 
@@ -92,6 +105,16 @@ def test_strict_array_and_torchrun_command_templates():
     )
     assert "OMP_NUM_THREADS=32" in willma["host_wrapper_argv"][-1]
 
+    evaluation = stage_command(
+        plan, "evaluation_generate_pi0", profile, authorization,
+        token=token, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    evaluation_wrapper = evaluation["host_wrapper_argv"][-1]
+    assert profile["ifeval_assets_manifest_path"] in evaluation_wrapper
+    assert profile["ifeval_assets_manifest_sha256"] in evaluation_wrapper
+    assert profile["ifeval_input_sha256"] in evaluation_wrapper
+    assert profile["ifeval_assets_manifest_path"] not in rollout["host_wrapper_argv"][-1]
+
 
 def test_gpu_allocation_gate_checks_count_and_model_before_loading():
     plan, _, profile = setup_contract()
@@ -126,6 +149,18 @@ def test_gpu_allocation_gate_checks_count_and_model_before_loading():
         assert "metadata" in str(error)
     else:
         raise AssertionError("GPU allocation mismatch must fail closed")
+
+
+def test_profile_rejects_ifeval_assets_outside_hf_cache():
+    _, _, profile = setup_contract()
+    changed = deepcopy(profile)
+    changed["ifeval_nltk_data_path"] = "/storage/prism/unbound/nltk"
+    changed["profile_sha256"] = hash_json({
+        key: value for key, value in changed.items()
+        if key != "profile_sha256"
+    })
+    with pytest.raises(ValueError, match="inside hf_cache_dir"):
+        validate_profile(changed)
 
 
 def test_resumable_dispatch_submits_only_implemented_preflight(tmp_path):

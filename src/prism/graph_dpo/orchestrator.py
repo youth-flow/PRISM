@@ -29,7 +29,7 @@ DPO_STAGES = (
     "dpo_uniform_direct",
 )
 EVALUATION_RUNS = (
-    "ours_warmup",
+    "pi0",
     "pilot_graph",
     "han_goyal_ma_v2_global",
     "uniform_global",
@@ -424,48 +424,78 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
             "fresh_lora_dpo_torchrun", "final_lora_adapter",
         ),
     )
-    _add(
-        stages, "evaluation_contract_import", phase="evaluation",
-        dependencies=("preflight",), resource=_manual_import(),
-        outputs=[_file(f"{root}/evaluation/evaluation_contract.json",
-                       content="frozen prompts, metrics, judge budget and comparator policy")],
-        purpose="Bind an evaluation protocol before generation; the experiment config does not yet freeze one.",
-        action="offline_import",
-        external_gate="explicit evaluation dataset, metrics, comparator and separate judge-budget contract",
-    )
-
     training_dependency = {
-        "ours_warmup": "dpo_ours_warmup",
         "pilot_graph": "dpo_ours_continuation",
         "han_goyal_ma_v2_global": "dpo_willma_direct",
         "uniform_global": "dpo_uniform_direct",
     }
+    _add(
+        stages, "evaluation_prompt_prepare", phase="evaluation",
+        dependencies=("prompt_pool_prepare",),
+        resource=_cpu(cpus=8, memory_gib=12, hours=4),
+        outputs=[
+            _file(f"{root}/evaluation/prompts/prompts.jsonl",
+                  content="500 held-out HH-test prompts, 125 per subset"),
+            _file(f"{root}/evaluation/prompts/manifest.json",
+                  content="train-disjoint prompt provenance and immutable hashes"),
+        ],
+        purpose="Freeze the held-out HH evaluation pool disjoint from the training graph.",
+        executor_status="available",
+        available_components=(
+            "hh_test_balanced_selection", "train_prompt_disjointness",
+            "immutable_evaluation_prompt_receipt",
+        ),
+    )
+
     evaluation_merges = []
     for run in EVALUATION_RUNS:
         generate = f"evaluation_generate_{run}"
         merge = f"evaluation_merge_{run}"
+        dependencies = ["evaluation_prompt_prepare"]
+        if run != "pi0":
+            dependencies.append(training_dependency[run])
         _add(
             stages, generate, phase="evaluation",
-            dependencies=("evaluation_contract_import", training_dependency[run]),
+            dependencies=tuple(dependencies),
             resource=_gpu_array(shards=shards, parallelism=array_parallelism,
-                                hours=8, purpose=f"evaluation generation for {run}"),
-            outputs=[_shard_set(
-                f"{root}/evaluation/{run}/shards/part-{{index:05d}}-of-{shards:05d}",
-                shards, ".jsonl", content="generated responses and model-side audit values")],
-            purpose=f"Generate the frozen evaluation suite for {run} in 32 shards.",
+                                hours=12, purpose=f"HH and IFEval generation for {run}"),
+            outputs=[
+                _shard_set(
+                    f"{root}/evaluation/hh/{run}/shards/part-{{index:05d}}-of-{shards:05d}",
+                    shards, ".jsonl",
+                    content="500 HH responses with KL/token audit values"),
+                _shard_set(
+                    f"{root}/evaluation/ifeval/{run}/shards/part-{{index:05d}}-of-{shards:05d}",
+                    shards, ".jsonl",
+                    content="541 official IFEval responses"),
+            ],
+            purpose=(
+                f"Generate coupled 500-HH and official 541-IFEval suites for {run} "
+                "in 32 shards."
+            ),
             run=run,
+            executor_status="available",
+            available_components=(
+                "offline_base_adapter_load", "shared_generation_seeds",
+                "sequence_kl_audit", "official_ifeval_generation",
+            ),
         )
         _add(
             stages, merge, phase="evaluation", dependencies=(generate,),
-            resource=_cpu(cpus=8, memory_gib=12, hours=4),
+            resource=_cpu(cpus=8, memory_gib=16, hours=4),
             outputs=[
-                _file(f"{root}/evaluation/{run}/responses.jsonl",
-                      content="merged exactly-once evaluation responses"),
-                _file(f"{root}/evaluation/{run}/offline_metrics.json",
-                      content="only metrics authorized by the imported evaluation contract"),
+                _file(f"{root}/evaluation/hh/{run}/metrics.json",
+                      content="sequence KL, tokens, EOS and truncation metrics"),
+                _file(f"{root}/evaluation/ifeval/{run}/metrics.json",
+                      content="four official IFEval metrics"),
             ],
-            purpose=f"Merge {run} shards and compute deterministic offline metrics.",
+            purpose=f"Merge {run} shards and compute hash-bound offline metrics.",
             action="fan_in", run=run,
+            executor_status="available",
+            available_components=(
+                "exact_shard_coverage", "sequence_kl_merge",
+                "pinned_official_ifeval_checker",
+            ),
         )
         evaluation_merges.append(merge)
 
@@ -473,31 +503,46 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
         stages, "evaluation_judge_export", phase="evaluation",
         dependencies=tuple(evaluation_merges),
         resource=_cpu(cpus=4, memory_gib=6, hours=2),
-        outputs=[
-            _file(f"{root}/evaluation/judge/requests.jsonl",
-                  content="blind evaluation requests under the imported comparator contract"),
-            _file(f"{root}/evaluation/judge/export_manifest.json",
-                  content="request hashes and separately authorized cost envelope"),
-        ],
+        outputs=[_file(f"{root}/evaluation/judge/packet.json",
+                       content="500 prompts x 5 comparisons x AB/BA blind packet")],
         purpose="Export evaluation judge requests only; the training-label budget is not reused.",
         action="offline_export",
+        executor_status="available",
+        available_components=("blind_ab_ba_packet", "no_network"),
     )
     _add(
         stages, "evaluation_judge_import", phase="evaluation",
         dependencies=("evaluation_judge_export",), resource=_manual_import(),
-        outputs=[_file(f"{root}/evaluation/judge/ledger.jsonl",
-                       content="validated blind evaluation results and response hashes")],
+        outputs=[_file(f"{root}/evaluation/judge/results.import.json",
+                       content="validated canonical AB/BA win rates and uncertainty")],
         purpose="Import evaluation judgments produced under a separate explicit budget.",
         action="offline_import",
         external_gate="separately authorized evaluation-judge execution and complete response bundle",
+        executor_status="available",
+        available_components=(
+            "separate_budget_authorization_gate", "local_judge_import",
+            "manual_receipt_sealing",
+        ),
     )
     _add(
-        stages, "evaluation_aggregate", phase="evaluation",
+        stages, "evaluation_offline_aggregate", phase="evaluation",
+        dependencies=tuple(evaluation_merges),
+        resource=_cpu(cpus=8, memory_gib=12, hours=4),
+        outputs=[_file(f"{root}/evaluation/summaries/offline/results.json",
+                       content="four-policy offline table with Judge marked pending")],
+        purpose="Aggregate KL, tokens and IFEval without requiring paid Judge work.",
+        executor_status="available",
+        available_components=("offline_advisor_table", "csv_export"),
+    )
+    _add(
+        stages, "evaluation_final_aggregate", phase="evaluation",
         dependencies=(*evaluation_merges, "evaluation_judge_import"),
         resource=_cpu(cpus=8, memory_gib=12, hours=4),
-        outputs=[_file(f"{root}/evaluation/summary.json",
-                       content="hash-bound four-run evaluation summary")],
-        purpose="Aggregate only metrics bound by the imported evaluation contract.",
+        outputs=[_file(f"{root}/evaluation/summaries/final/results.json",
+                       content="hash-bound four-policy final evaluation table")],
+        purpose="Aggregate offline metrics and separately budgeted blind win rates.",
+        executor_status="available",
+        available_components=("final_advisor_table", "csv_export"),
     )
 
     plan = {
@@ -511,7 +556,7 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
             "activation_overlay_supported": True,
             "command_generation_supported": True,
             "cluster_submit_adapter_supported": True,
-            "scientific_stage_executors_complete": False,
+            "scientific_stage_executors_complete": True,
             "authorization_protocol": AUTHORIZATION_PROTOCOL,
             "required_authorization_scopes": list(AUTHORIZATION_SCOPES),
             "allow_training_without_authorization": False,

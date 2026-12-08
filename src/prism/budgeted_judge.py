@@ -22,7 +22,15 @@ import yaml
 from .api_budget import BudgetExceeded, BudgetTransport, DispatchPaused, USDBudget
 from .io import digest, dump, rows
 from .judges import APIJudge,_NoRedirect,FlexCapacityUnavailable
-from .local_judge import _load_packet, _openai_response_packet, _records, _transport_retry_protocol, NETWORK_RETRY_LIMIT, run_packet
+from .local_judge import (
+    NETWORK_RETRY_LIMIT,
+    _load_packet,
+    _openai_response_packet,
+    _records,
+    _transport_retry_protocol,
+    reject_graph_dpo_paid_execution,
+    run_packet,
+)
 
 
 def _transport_error_metadata(error):
@@ -118,6 +126,7 @@ def _validate_manifest(m):
         path=Path(spec['packet']);result=Path(spec['results'])
         if digest(path)!=spec['packet_sha256']:raise ValueError('Judge packet bytes changed')
         p=_load_packet(path)
+        reject_graph_dpo_paid_execution(p)
         if p.get('evaluation_profile'):
             if p['evaluation_profile']['profile']!=profile:raise ValueError('Explicit evaluation profile does not match the manifest')
             if profile['evaluation_role']=='crosscheck' and not p.get('task_subset'):

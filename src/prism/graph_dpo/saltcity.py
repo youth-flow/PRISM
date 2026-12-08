@@ -28,7 +28,7 @@ from .orchestrator import (
 )
 
 
-PROFILE_PROTOCOL = "graph_dpo_saltcity_profile_v1"
+PROFILE_PROTOCOL = "graph_dpo_saltcity_profile_v2"
 DISPATCH_PROTOCOL = "graph_dpo_saltcity_dispatch_v1"
 STATE_PROTOCOL = "graph_dpo_saltcity_state_v1"
 _SAFE = re.compile(r"[A-Za-z0-9_.-]+\Z")
@@ -67,6 +67,8 @@ def validate_profile(profile):
     for key in (
         "source_dir", "container_source_dir", "run_dir", "logs_dir",
         "job_work_dir", "hf_cache_dir", "source_manifest_path",
+        "ifeval_input_path", "ifeval_official_source_path",
+        "ifeval_nltk_data_path", "ifeval_assets_manifest_path",
         "runtime_cache_dir", "image_path",
         "plan_path", "profile_path", "authorization_path", "config_path",
         "container_runtime_executable", "bash_executable",
@@ -82,9 +84,14 @@ def validate_profile(profile):
     for key in ("plan_path", "profile_path", "authorization_path", "config_path"):
         if not PurePosixPath(profile[key]).is_relative_to(run_dir):
             raise ValueError(f"{key} must stay inside the read-write run_dir mount")
-    if not PurePosixPath(profile["source_manifest_path"]).is_relative_to(
-            PurePosixPath(profile["hf_cache_dir"])):
-        raise ValueError("source_manifest_path must stay inside hf_cache_dir")
+    hf_cache = PurePosixPath(profile["hf_cache_dir"])
+    for key in (
+        "source_manifest_path", "ifeval_input_path",
+        "ifeval_official_source_path", "ifeval_nltk_data_path",
+        "ifeval_assets_manifest_path",
+    ):
+        if not PurePosixPath(profile[key]).is_relative_to(hf_cache):
+            raise ValueError(f"{key} must stay inside hf_cache_dir")
     if profile.get("container_runtime_kind") not in {"apptainer", "singularity"}:
         raise ValueError("container_runtime_kind must be apptainer or singularity")
     if (profile.get("container_python") != "python"
@@ -99,6 +106,11 @@ def validate_profile(profile):
         raise ValueError("source_commit must be a full Git commit")
     if not _SHA256.fullmatch(str(profile.get("source_manifest_sha256"))):
         raise ValueError("source_manifest_sha256 must be a SHA-256 digest")
+    if not _SHA256.fullmatch(str(profile.get("ifeval_assets_manifest_sha256"))):
+        raise ValueError("ifeval_assets_manifest_sha256 must be a SHA-256 digest")
+    from .evaluation_runtime import IFEVAL_INPUT_SHA256
+    if profile.get("ifeval_input_sha256") != IFEVAL_INPUT_SHA256:
+        raise ValueError("ifeval_input_sha256 must bind the frozen official input")
     if profile.get("export_policy") != "NONE":
         raise ValueError("Saltcity graph jobs must use --export=NONE")
     return profile
@@ -106,12 +118,16 @@ def validate_profile(profile):
 
 def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
                  source_dir, container_source_dir, run_dir, logs_dir,
-                 job_work_dir, hf_cache_dir, source_manifest_path, runtime_cache_dir,
+                 job_work_dir, hf_cache_dir, source_manifest_path,
+                 ifeval_input_path, ifeval_official_source_path,
+                 ifeval_nltk_data_path, ifeval_assets_manifest_path,
+                 runtime_cache_dir,
                  image_path, image_sha256, plan_path, authorization_path,
                  profile_path, config_path, container_runtime_kind,
                  container_runtime_executable, container_python,
                  container_torchrun, bash_executable, sha256sum_executable,
                  sbatch_executable, source_commit, source_manifest_sha256,
+                 ifeval_input_sha256, ifeval_assets_manifest_sha256,
                  expected_gpu_model):
     value = {
         "protocol": PROFILE_PROTOCOL,
@@ -121,6 +137,10 @@ def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
         "run_dir": run_dir, "logs_dir": logs_dir,
         "job_work_dir": job_work_dir, "hf_cache_dir": hf_cache_dir,
         "source_manifest_path": source_manifest_path,
+        "ifeval_input_path": ifeval_input_path,
+        "ifeval_official_source_path": ifeval_official_source_path,
+        "ifeval_nltk_data_path": ifeval_nltk_data_path,
+        "ifeval_assets_manifest_path": ifeval_assets_manifest_path,
         "runtime_cache_dir": runtime_cache_dir,
         "image_path": image_path, "image_sha256": image_sha256,
         "plan_path": plan_path, "profile_path": profile_path,
@@ -135,6 +155,8 @@ def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
         "sbatch_executable": sbatch_executable,
         "source_commit": source_commit,
         "source_manifest_sha256": source_manifest_sha256,
+        "ifeval_input_sha256": ifeval_input_sha256,
+        "ifeval_assets_manifest_sha256": ifeval_assets_manifest_sha256,
         "expected_gpu_model": expected_gpu_model,
         "export_policy": "NONE",
     }
@@ -272,13 +294,26 @@ def _container_wrapper(spec, profile, payload):
     container_line += " " + shlex.join(payload)
 
     sha = profile["sha256sum_executable"]
-    script = "; ".join([
+    checks = [
         "set -euo pipefail",
         "umask 027",
         f"test \"$(cat {shlex.quote(source + '/.source.commit')})\" = {shlex.quote(profile['source_commit'])}",
         f"printf '%s  %s\\n' {shlex.quote(profile['source_manifest_sha256'])} {shlex.quote(source + '/.source.sha256')} | {shlex.quote(sha)} --check --status",
         f"(cd {shlex.quote(source)} && {shlex.quote(sha)} --check --status .source.sha256)",
         f"printf '%s  %s\\n' {shlex.quote(profile['image_sha256'])} {shlex.quote(profile['image_path'])} | {shlex.quote(sha)} --check --status",
+    ]
+    if spec["phase"] == "evaluation":
+        checks.extend([
+            f"printf '%s  %s\\n' "
+            f"{shlex.quote(profile['ifeval_input_sha256'])} "
+            f"{shlex.quote(profile['ifeval_input_path'])} | "
+            f"{shlex.quote(sha)} --check --status",
+            f"printf '%s  %s\\n' "
+            f"{shlex.quote(profile['ifeval_assets_manifest_sha256'])} "
+            f"{shlex.quote(profile['ifeval_assets_manifest_path'])} | "
+            f"{shlex.quote(sha)} --check --status"
+        ])
+    script = "; ".join([*checks,
         f"test ! -e \"{jobroot}\"",
         f"mkdir -p \"{jobroot}/home\" \"{jobroot}/tmp\"",
         f"export {cache_variable}={shlex.quote(profile['runtime_cache_dir'])}",

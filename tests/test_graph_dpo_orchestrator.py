@@ -64,6 +64,10 @@ def test_plan_freezes_32_shards_and_saltcity_launchers():
     } <= set(plan["runtime_coverage"]["implemented"])
     assert set(DPO_STAGES) <= set(plan["runtime_coverage"]["implemented"])
     assert set(DPO_STAGES).isdisjoint(plan["runtime_coverage"]["missing_adapters"])
+    assert plan["evaluation_runs"] == [
+        "pi0", "pilot_graph", "han_goyal_ma_v2_global", "uniform_global",
+    ]
+    assert plan["runtime_coverage"]["missing_adapters"] == []
     for name in DPO_STAGES:
         resource = stages[name]["resource"]
         assert resource["gpus"] == 4
@@ -95,6 +99,25 @@ def test_dag_separates_adaptive_and_direct_training_paths():
     assert plan["fairness"]["adaptive_step_intervals"] == [[0, 32], [32, 288]]
     assert plan["fairness"]["direct_step_interval"] == [0, 288]
 
+    assert stages["evaluation_prompt_prepare"]["dependencies"] == [
+        "prompt_pool_prepare",
+    ]
+    assert stages["evaluation_generate_pi0"]["dependencies"] == [
+        "evaluation_prompt_prepare",
+    ]
+    assert stages["evaluation_generate_pilot_graph"]["dependencies"] == [
+        "evaluation_prompt_prepare", "dpo_ours_continuation",
+    ]
+    assert stages[
+        "evaluation_generate_han_goyal_ma_v2_global"
+    ]["dependencies"] == [
+        "evaluation_prompt_prepare", "dpo_willma_direct",
+    ]
+    assert stages["evaluation_generate_uniform_global"]["dependencies"] == [
+        "evaluation_prompt_prepare", "dpo_uniform_direct",
+    ]
+    assert not any("warmup" in name for name in plan["evaluation_runs"])
+
     order = plan["topological_order"]
     for stage, spec in stages.items():
         for dependency in spec["dependencies"]:
@@ -125,9 +148,7 @@ def test_hash_bound_receipts_unlock_only_dependency_ready_stages():
         output_sha256={"contracts/preflight.json": SHA},
     )
     receipts = {"preflight": preflight}
-    assert ready_stages(plan, receipts) == [
-        "prompt_pool_prepare", "evaluation_contract_import",
-    ]
+    assert ready_stages(plan, receipts) == ["prompt_pool_prepare"]
 
     prompts = make_stage_receipt(
         plan, "prompt_pool_prepare", receipts,
@@ -136,6 +157,7 @@ def test_hash_bound_receipts_unlock_only_dependency_ready_stages():
     )
     receipts["prompt_pool_prepare"] = prompts
     assert "candidate_rollout_shards" in ready_stages(plan, receipts)
+    assert "evaluation_prompt_prepare" in ready_stages(plan, receipts)
 
     rollout = make_stage_receipt(
         plan, "candidate_rollout_shards", receipts,

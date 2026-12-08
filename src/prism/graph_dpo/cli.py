@@ -129,7 +129,9 @@ def _parser():
     profile.add_argument("--gpu-gres-base", required=True)
     for name in (
         "source-dir", "run-dir", "logs-dir", "job-work-dir",
-        "hf-cache-dir", "source-manifest-path", "runtime-cache-dir", "image-path", "plan-path",
+        "hf-cache-dir", "source-manifest-path", "ifeval-input-path",
+        "ifeval-official-source-path", "ifeval-nltk-data-path",
+        "ifeval-assets-manifest-path", "runtime-cache-dir", "image-path", "plan-path",
         "profile-path", "authorization-path", "config-path",
         "container-runtime-executable", "bash-executable",
         "sha256sum-executable", "sbatch-executable",
@@ -143,6 +145,8 @@ def _parser():
     profile.add_argument("--image-sha256", required=True)
     profile.add_argument("--source-commit", required=True)
     profile.add_argument("--source-manifest-sha256", required=True)
+    profile.add_argument("--ifeval-input-sha256", required=True)
+    profile.add_argument("--ifeval-assets-manifest-sha256", required=True)
     profile.add_argument("--expected-gpu-model", required=True)
     profile.add_argument("--output", required=True)
 
@@ -195,6 +199,23 @@ def _parser():
     seal_import.add_argument("--authorization-token", required=True)
     seal_import.add_argument("--confirm-plan-sha256", required=True)
     seal_import.add_argument("--execute", action="store_true")
+
+    seal_evaluation = commands.add_parser(
+        "seal-evaluation-judge-import",
+        help=(
+            "locally validate a complete evaluation Judge bundle under a "
+            "separate budget authorization"
+        ),
+    )
+    seal_evaluation.add_argument("--plan", required=True)
+    seal_evaluation.add_argument("--receipts-dir", required=True)
+    seal_evaluation.add_argument("--authorization", required=True)
+    seal_evaluation.add_argument("--authorization-token", required=True)
+    seal_evaluation.add_argument("--confirm-plan-sha256", required=True)
+    seal_evaluation.add_argument(
+        "--evaluation-budget-authorization", required=True,
+    )
+    seal_evaluation.add_argument("--execute", action="store_true")
 
     label_status = commands.add_parser("label-status", help="inspect saved label progress")
     label_status.add_argument("--packet", required=True)
@@ -256,6 +277,10 @@ def main(argv=None):
                 run_dir=args.run_dir, logs_dir=args.logs_dir,
                 job_work_dir=args.job_work_dir, hf_cache_dir=args.hf_cache_dir,
                 source_manifest_path=args.source_manifest_path,
+                ifeval_input_path=args.ifeval_input_path,
+                ifeval_official_source_path=args.ifeval_official_source_path,
+                ifeval_nltk_data_path=args.ifeval_nltk_data_path,
+                ifeval_assets_manifest_path=args.ifeval_assets_manifest_path,
                 runtime_cache_dir=args.runtime_cache_dir,
                 image_path=args.image_path, image_sha256=args.image_sha256,
                 plan_path=args.plan_path, profile_path=args.profile_path,
@@ -270,6 +295,10 @@ def main(argv=None):
                 sbatch_executable=args.sbatch_executable,
                 source_commit=args.source_commit,
                 source_manifest_sha256=args.source_manifest_sha256,
+                ifeval_input_sha256=args.ifeval_input_sha256,
+                ifeval_assets_manifest_sha256=(
+                    args.ifeval_assets_manifest_sha256
+                ),
                 expected_gpu_model=args.expected_gpu_model,
             )
             if Path(args.output).as_posix() != args.profile_path:
@@ -331,6 +360,19 @@ def main(argv=None):
             )
             _print(value)
             return value
+        if args.command == "seal-evaluation-judge-import":
+            if not args.execute:
+                parser.error("seal-evaluation-judge-import requires --execute")
+            from .evaluation_runtime import seal_manual_evaluation_judge_import
+            value = seal_manual_evaluation_judge_import(
+                plan, read_json(args.authorization),
+                args.evaluation_budget_authorization,
+                authorization_token=args.authorization_token,
+                confirm_plan_sha256=args.confirm_plan_sha256,
+                completed_receipts=_receipts(args.receipts_dir),
+            )
+            _print(value)
+            return value
         if args.command == "show":
             matches = [spec for spec in plan["stages"] if spec["stage"] == args.stage]
             if not matches:
@@ -373,6 +415,16 @@ def main(argv=None):
                         authorization_token=args.authorization_token,
                         confirm_plan_sha256=args.confirm_plan_sha256,
                         completed_receipts=receipts,
+                    )
+                elif args.stage.startswith("evaluation_"):
+                    from .evaluation_runtime import execute_evaluation_stage
+                    value = execute_evaluation_stage(
+                        plan, args.stage, load_config(args.config), profile,
+                        authorization,
+                        authorization_token=args.authorization_token,
+                        confirm_plan_sha256=args.confirm_plan_sha256,
+                        completed_receipts=receipts,
+                        array_index=array_index,
                     )
                 else:
                     from .science_runtime import execute_science_stage

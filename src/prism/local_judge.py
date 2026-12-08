@@ -20,6 +20,33 @@ from .judges import APIJudge, _messages, _parse, evaluation_call_seed, judge_pro
 
 
 NETWORK_RETRY_LIMIT = 2
+GRAPH_DPO_EVALUATION_PACKET_PROTOCOL = "graph_dpo_blind_judge_packet_v1"
+
+
+def _graph_dpo_evaluation_packet(packet):
+    graph = packet.get("graph_dpo", {}) if isinstance(packet, dict) else {}
+    return (
+        packet.get("role") == "evaluation"
+        and (
+            packet.get("method") == "graph-dpo-final"
+            or (
+                isinstance(graph, dict)
+                and graph.get("protocol")
+                == GRAPH_DPO_EVALUATION_PACKET_PROTOCOL
+            )
+        )
+    )
+
+
+def reject_graph_dpo_paid_execution(packet):
+    """Keep Graph-DPO Judge packets outside every generic paid executor."""
+    if _graph_dpo_evaluation_packet(packet):
+        raise PermissionError(
+            "Graph-DPO evaluation dispatch is unavailable: use only the "
+            "offline export/import boundary until a dedicated executor "
+            "enforces its separate authorization and isolated ledger"
+        )
+    return packet
 
 
 def _network_failure(result):
@@ -55,6 +82,14 @@ def _validate_request_transport(packet,task,call,result):
 
 def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _compact_hash(value):
+    payload = json.dumps(
+        value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _call_hash(task, call):
@@ -184,6 +219,10 @@ def _load_packet(path):
     fallback = None if packet.get("judge_protocol") == "preference_tool_enum_v4" else expected_endpoint
     if packet.get("request_endpoint", fallback) != expected_endpoint:
         raise ValueError("Judge packet execution endpoint changed")
+    if (_graph_dpo_evaluation_packet(packet)
+            and packet["graph_dpo"].get("judge_profile_sha256")
+            != _compact_hash(packet["settings"])):
+        raise ValueError("Graph-DPO Judge profile identity changed")
     _execution_settings(packet['settings'],packet['role'],packet.get('execution_overrides'))
     if packet.get('evaluation_profile'):
         from .evaluation_protocol import validate_evidence
@@ -219,6 +258,17 @@ def _records(packet, results, *, with_accounting=False):
                 or result.get('configured_model')!=packet['settings']['model']
                 or result.get('request_endpoint')!=packet['request_endpoint']):
             raise ValueError('Evaluation results use a different model or endpoint')
+        if _graph_dpo_evaluation_packet(packet):
+            if (result.get("backend") != packet["settings"]["backend"]
+                    or result.get("configured_model")
+                    != packet["settings"]["model"]
+                    or result.get("request_endpoint")
+                    != packet["request_endpoint"]
+                    or result.get("judge_profile_sha256")
+                    != packet["graph_dpo"]["judge_profile_sha256"]):
+                raise ValueError(
+                    "Graph-DPO Judge result model/backend/endpoint/profile changed"
+                )
         if packet.get("judge_protocol") == "preference_tool_enum_v4":
             calls = result.get("tool_calls") or []
             if (result.get("request_endpoint") != packet.get("request_endpoint")
@@ -285,6 +335,7 @@ def run_packet(packet_path, results, *, execute=False, transport=None, workers=1
     if type(network_retries) is not int or not 0 <= network_retries <= NETWORK_RETRY_LIMIT:
         raise ValueError("Extra network retries must be in 0..2")
     packet = _load_packet(packet_path)
+    reject_graph_dpo_paid_execution(packet)
     if (packet.get('evaluation_profile',{}).get('profile',{}).get('evaluation_role')=='crosscheck'
             and not packet.get('task_subset')):
         raise ValueError('The full crosscheck parent is not executable; use the fixed subset')
