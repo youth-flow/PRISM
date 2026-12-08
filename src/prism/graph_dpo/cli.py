@@ -199,6 +199,7 @@ def _parser():
         "--phase", choices=("pilot", "main"), required=True,
     )
     label_authorize.add_argument("--receipts-dir", required=True)
+    label_authorize.add_argument("--physical-run-root")
     label_authorize.add_argument("--authority-note", required=True)
     label_authorize.add_argument("--nonce", required=True)
     label_authorize.add_argument("--output", required=True)
@@ -212,6 +213,7 @@ def _parser():
         "--phase", choices=("pilot", "main"), required=True,
     )
     plan_dispatch.add_argument("--receipts-dir", required=True)
+    plan_dispatch.add_argument("--physical-run-root")
     plan_dispatch.add_argument("--api-authorization")
     plan_dispatch.add_argument("--authorization-token")
     plan_dispatch.add_argument("--timeout-seconds", type=int, default=180)
@@ -309,6 +311,7 @@ def main(argv=None):
             value = make_plan_api_authorization(
                 plan, args.phase, _receipts(args.receipts_dir),
                 authority_note=args.authority_note, nonce=args.nonce,
+                physical_run_root=args.physical_run_root,
             )
             write_json(args.output, value)
             _print(value)
@@ -332,6 +335,7 @@ def main(argv=None):
                 execute=args.execute, api_authorization=api_authorization,
                 authorization_token=args.authorization_token,
                 timeout_seconds=args.timeout_seconds, workers=args.workers,
+                physical_run_root=args.physical_run_root,
             )
             _print(value)
             return value

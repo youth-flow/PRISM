@@ -55,3 +55,75 @@ def test_dependency_audit_rejects_wrong_direct_dependency_set(tmp_path):
         verify_stage_dependency_outputs(
             plan, "prompt_pool_prepare", {"preflight": broken},
         )
+
+
+def _mirror_fixture(tmp_path):
+    logical_root = "/online1/unit/graph-dpo-run"
+    plan = build_plan(load_config(CONFIG), run_root=logical_root)
+    mirror = (tmp_path / "mirror").resolve()
+    output = mirror / "contracts" / "preflight.json"
+    output.parent.mkdir(parents=True)
+    output.write_text("verified mirror", encoding="utf-8")
+    logical_output = f"{logical_root}/contracts/preflight.json"
+    receipt = make_stage_receipt(
+        plan,
+        "preflight",
+        {},
+        input_sha256={},
+        output_sha256={logical_output: digest(output)},
+    )
+    return plan, mirror, output, logical_output, {"preflight": receipt}
+
+
+def test_dependency_audit_rehashes_physical_mirror_for_logical_receipt(tmp_path):
+    plan, mirror, output, logical_output, completed = _mirror_fixture(tmp_path)
+    assert verify_stage_dependency_outputs(
+        plan,
+        "prompt_pool_prepare",
+        completed,
+        physical_run_root=mirror,
+    ) == {"preflight": {logical_output: digest(output)}}
+    output.write_text("mutated mirror", encoding="utf-8")
+    with pytest.raises(ValueError, match="output changed"):
+        verify_stage_dependency_outputs(
+            plan,
+            "prompt_pool_prepare",
+            completed,
+            physical_run_root=mirror,
+        )
+
+
+@pytest.mark.parametrize(
+    "logical_output",
+    [
+        "/online1/unit/other-run/preflight.json",
+        "/online1/unit/graph-dpo-run/../outside.json",
+    ],
+)
+def test_dependency_audit_rejects_logical_path_outside_mirror_root(
+    tmp_path, logical_output,
+):
+    plan, mirror, _, _, completed = _mirror_fixture(tmp_path)
+    broken = deepcopy(completed["preflight"])
+    broken["output_sha256"] = {logical_output: "0" * 64}
+    broken["receipt_sha256"] = hash_json({
+        key: value for key, value in broken.items() if key != "receipt_sha256"
+    })
+    with pytest.raises(ValueError, match="outside|absolute logical"):
+        verify_stage_dependency_outputs(
+            plan,
+            "prompt_pool_prepare",
+            {"preflight": broken},
+            physical_run_root=mirror,
+        )
+
+
+def test_dependency_audit_rejects_relative_physical_mirror(tmp_path):
+    plan, _, _, _, completed = _mirror_fixture(tmp_path)
+    with pytest.raises(ValueError, match="absolute native path"):
+        verify_stage_dependency_outputs(
+            plan,
+            "prompt_pool_prepare",
+            completed,
+            physical_run_root="relative-mirror",
+        )

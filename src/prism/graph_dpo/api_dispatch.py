@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 from threading import Lock, RLock
@@ -623,7 +623,30 @@ def label_status(packet_path, result_path, ledger_path=None):
     }
 
 
-def _plan_phase_paths(plan, phase):
+def _logical_plan_paths(plan):
+    raw_root = plan.get("run_root")
+    if not isinstance(raw_root, str) or not raw_root:
+        raise ValueError("Plan-bound API dispatch requires a run_root")
+    posix_root = PurePosixPath(raw_root)
+    if posix_root.is_absolute() and ".." not in posix_root.parts:
+        label_root = posix_root / "labels"
+        return {
+            "root": str(posix_root),
+            "shared_ledger": str(label_root / "api_budget.sqlite"),
+            "sidecar": str(label_root / "api_budget.contract.json"),
+        }
+    native_root = Path(raw_root)
+    if native_root.is_absolute() and ".." not in native_root.parts:
+        label_root = native_root / "labels"
+        return {
+            "root": str(native_root),
+            "shared_ledger": str(label_root / "api_budget.sqlite"),
+            "sidecar": str(label_root / "api_budget.contract.json"),
+        }
+    raise ValueError("Plan-bound API dispatch requires an absolute logical run_root")
+
+
+def _plan_phase_paths(plan, phase, *, physical_run_root=None):
     if phase not in {"pilot", "main"}:
         raise ValueError("phase must be pilot or main")
     if plan.get("experiment_protocol") != "hh_fixed_pool_graph_dpo_continuation_v3":
@@ -631,13 +654,23 @@ def _plan_phase_paths(plan, phase):
             "The current source executes only continuation v3; use the archived "
             "r2 source for v2 audit/replay"
         )
-    root = Path(plan["run_root"])
-    if not root.is_absolute():
-        raise ValueError("Plan-bound API dispatch requires an absolute run_root")
+    logical = _logical_plan_paths(plan)
+    if physical_run_root is None:
+        root = Path(plan["run_root"])
+        if not root.is_absolute():
+            raise ValueError(
+                "This platform requires an absolute --physical-run-root mirror"
+            )
+    else:
+        root = Path(physical_run_root)
+        if not root.is_absolute():
+            raise ValueError("physical_run_root must be an absolute native path")
+        root = root.resolve()
     label_root = root / "labels"
     phase_root = label_root / phase
     return {
         "root": root,
+        "logical_root": logical["root"],
         "packet": phase_root / "packet.json",
         "results": phase_root / "results.jsonl",
         "shared_ledger": label_root / "api_budget.sqlite",
@@ -652,17 +685,15 @@ def _plan_phase_paths(plan, phase):
 
 
 def _expected_plan_ledger_contract(plan):
-    paths = _plan_phase_paths(plan, "pilot")
+    logical = _logical_plan_paths(plan)
     body = {
         "schema_version": 1,
         "protocol": LEDGER_CONTRACT_PROTOCOL,
         "plan_sha256": plan["plan_sha256"],
         "experiment_protocol": plan["experiment_protocol"],
-        "run_root": str(paths["root"]),
-        "ledger_path": str(paths["shared_ledger"]),
-        "sidecar_path": str(
-            paths["shared_ledger"].with_name("api_budget.contract.json")
-        ),
+        "run_root": logical["root"],
+        "ledger_path": logical["shared_ledger"],
+        "sidecar_path": logical["sidecar"],
         "model": MODEL,
         "purpose": PURPOSE,
         "review_ceiling_usd": REVIEW_CEILING_USD,
@@ -679,19 +710,24 @@ def _label_artifacts_exist(root):
                for phase in ("pilot", "main") for name in names)
 
 
-def initialize_plan_api_ledger(plan):
+def initialize_plan_api_ledger(plan, *, physical_run_root=None):
     """Create the one v3 USD ledger before any label packet is published."""
     from .orchestrator import validate_plan
 
     validate_plan(plan)
     contract = _expected_plan_ledger_contract(plan)
-    ledger = Path(contract["ledger_path"])
-    sidecar = Path(contract["sidecar_path"])
+    paths = _plan_phase_paths(
+        plan, "pilot", physical_run_root=physical_run_root,
+    )
+    ledger = paths["shared_ledger"]
+    sidecar = ledger.with_name("api_budget.contract.json")
     if ledger.exists() or sidecar.exists():
         if not ledger.is_file() or not sidecar.is_file():
             raise RuntimeError("Canonical API ledger/sidecar pair is incomplete")
-        return verify_plan_api_ledger(plan)
-    if _label_artifacts_exist(contract["run_root"]):
+        return verify_plan_api_ledger(
+            plan, physical_run_root=physical_run_root,
+        )
+    if _label_artifacts_exist(paths["root"]):
         raise RuntimeError(
             "Refusing to recreate a missing canonical ledger after label artifacts exist"
         )
@@ -711,21 +747,28 @@ def initialize_plan_api_ledger(plan):
             ),
         )
     _write_immutable(sidecar, contract)
-    return verify_plan_api_ledger(plan)
+    return verify_plan_api_ledger(
+        plan, physical_run_root=physical_run_root,
+    )
 
 
-def verify_plan_api_ledger(plan, ledger_path=None):
+def verify_plan_api_ledger(
+    plan, ledger_path=None, *, physical_run_root=None,
+):
     """Verify the canonical sidecar, generic USD contract, and DB identity."""
     from .orchestrator import validate_plan
 
     validate_plan(plan)
     expected = _expected_plan_ledger_contract(plan)
-    canonical = Path(expected["ledger_path"]).resolve()
+    paths = _plan_phase_paths(
+        plan, "pilot", physical_run_root=physical_run_root,
+    )
+    canonical = paths["shared_ledger"].resolve()
     if ledger_path is not None and Path(ledger_path).resolve() != canonical:
         raise ValueError("v3 label work requires the canonical shared USD ledger")
-    sidecar = Path(expected["sidecar_path"])
+    sidecar = canonical.with_name("api_budget.contract.json")
     if not canonical.is_file() or not sidecar.is_file():
-        if _label_artifacts_exist(expected["run_root"]):
+        if _label_artifacts_exist(paths["root"]):
             raise RuntimeError(
                 "Canonical API ledger/sidecar is missing after label artifacts exist"
             )
@@ -790,11 +833,15 @@ def _ledger_snapshot(ledger_path):
     }
 
 
-def verify_pilot_settlement_in_shared_ledger(plan):
+def verify_pilot_settlement_in_shared_ledger(plan, *, physical_run_root=None):
     """Require the sealed pilot rows to remain in the canonical live ledger."""
-    paths = _plan_phase_paths(plan, "pilot")
+    paths = _plan_phase_paths(
+        plan, "pilot", physical_run_root=physical_run_root,
+    )
     ledger = paths["shared_ledger"]
-    verify_plan_api_ledger(plan, ledger)
+    verify_plan_api_ledger(
+        plan, ledger, physical_run_root=physical_run_root,
+    )
     settlement_path = paths["root"] / "labels" / "pilot" / "settlement.json"
     packet = load_label_packet(paths["packet"])
     records = _load_result_records(paths["results"], packet)
@@ -806,6 +853,7 @@ def verify_pilot_settlement_in_shared_ledger(plan):
         records,
         plan=plan,
         ledger_path=ledger,
+        physical_run_root=physical_run_root,
     )
     snapshot = settlement["ledger_snapshot"]
     if (
@@ -865,18 +913,26 @@ def make_plan_api_authorization(
     *,
     authority_note,
     nonce,
+    physical_run_root=None,
 ):
     """Create a reviewable authorization bound to one formal v3 packet."""
     from .dependency_audit import verify_stage_dependency_outputs
     from .orchestrator import validate_plan
 
     validate_plan(plan)
-    paths = _plan_phase_paths(plan, phase)
-    verify_plan_api_ledger(plan, paths["shared_ledger"])
+    paths = _plan_phase_paths(
+        plan, phase, physical_run_root=physical_run_root,
+    )
+    verify_plan_api_ledger(
+        plan, paths["shared_ledger"], physical_run_root=physical_run_root,
+    )
     if phase == "main":
-        verify_pilot_settlement_in_shared_ledger(plan)
+        verify_pilot_settlement_in_shared_ledger(
+            plan, physical_run_root=physical_run_root,
+        )
     verify_stage_dependency_outputs(
         plan, paths["import_stage"], completed_receipts,
+        physical_run_root=physical_run_root,
     )
     if not isinstance(authority_note, str) or len(authority_note.strip()) < 12:
         raise ValueError("API authority_note must explain the explicit paid action")
@@ -893,14 +949,15 @@ def make_plan_api_authorization(
         "protocol": API_AUTHORIZATION_PROTOCOL,
         "plan_sha256": plan["plan_sha256"],
         "experiment_protocol": plan["experiment_protocol"],
-        "run_root": str(paths["root"]),
+        "run_root": paths["logical_root"],
+        "physical_run_root": str(paths["root"].resolve()),
         "phase": phase,
         "export_stage": paths["export_stage"],
         "packet_id": packet["packet_id"],
         "packet_sha256": digest(paths["packet"]),
         "label_observation_count": len(packet["contexts"]),
-        "shared_ledger_path": str(paths["shared_ledger"]),
-        "result_path": str(paths["results"]),
+        "shared_ledger_path": str(paths["shared_ledger"].resolve()),
+        "result_path": str(paths["results"].resolve()),
         "model": MODEL,
         "max_attempts": MAX_ATTEMPTS,
         "review_ceiling_usd": REVIEW_CEILING_USD,
@@ -925,14 +982,15 @@ def _validate_plan_api_authorization(plan, packet, paths, authorization, token):
         "protocol": API_AUTHORIZATION_PROTOCOL,
         "plan_sha256": plan["plan_sha256"],
         "experiment_protocol": plan["experiment_protocol"],
-        "run_root": str(paths["root"]),
+        "run_root": paths["logical_root"],
+        "physical_run_root": str(paths["root"].resolve()),
         "phase": packet["phase"],
         "export_stage": paths["export_stage"],
         "packet_id": packet["packet_id"],
         "packet_sha256": digest(paths["packet"]),
         "label_observation_count": paths["expected_observations"],
-        "shared_ledger_path": str(paths["shared_ledger"]),
-        "result_path": str(paths["results"]),
+        "shared_ledger_path": str(paths["shared_ledger"].resolve()),
+        "result_path": str(paths["results"].resolve()),
         "model": MODEL,
         "max_attempts": MAX_ATTEMPTS,
         "review_ceiling_usd": REVIEW_CEILING_USD,
@@ -968,18 +1026,26 @@ def dispatch_plan_label_phase(
     transport=None,
     timeout_seconds=TIMEOUT_SECONDS,
     workers=1,
+    physical_run_root=None,
 ):
     """Dispatch only the plan-bound formal packet using one shared USD ledger."""
     from .dependency_audit import verify_stage_dependency_outputs
     from .orchestrator import validate_plan
 
     validate_plan(plan)
-    paths = _plan_phase_paths(plan, phase)
-    verify_plan_api_ledger(plan, paths["shared_ledger"])
+    paths = _plan_phase_paths(
+        plan, phase, physical_run_root=physical_run_root,
+    )
+    verify_plan_api_ledger(
+        plan, paths["shared_ledger"], physical_run_root=physical_run_root,
+    )
     if phase == "main":
-        verify_pilot_settlement_in_shared_ledger(plan)
+        verify_pilot_settlement_in_shared_ledger(
+            plan, physical_run_root=physical_run_root,
+        )
     verify_stage_dependency_outputs(
         plan, paths["import_stage"], completed_receipts,
+        physical_run_root=physical_run_root,
     )
     packet = load_label_packet(paths["packet"])
     if (
@@ -1004,6 +1070,8 @@ def dispatch_plan_label_phase(
         **result,
         "plan_sha256": plan["plan_sha256"],
         "formal_plan_bound": True,
+        "logical_run_root": paths["logical_root"],
+        "physical_run_root": str(paths["root"].resolve()),
         "packet_path": str(paths["packet"]),
         "result_path": str(paths["results"]),
         "shared_ledger_path": str(paths["shared_ledger"]),
@@ -1128,6 +1196,7 @@ def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=Fals
 
 def seal_phase_settlement(
     packet_path, result_path, ledger_path, output_path, *, plan=None,
+    physical_run_root=None,
 ):
     """Freeze packet-scoped SQLite settlements before a phase import."""
     packet = load_label_packet(packet_path)
@@ -1145,7 +1214,9 @@ def seal_phase_settlement(
     if not ledger.is_file():
         raise FileNotFoundError("USD ledger is missing")
     formal_ledger = (
-        verify_plan_api_ledger(plan, ledger)["contract"]
+        verify_plan_api_ledger(
+            plan, ledger, physical_run_root=physical_run_root,
+        )["contract"]
         if plan is not None else None
     )
     prefix = f"graph-label/{packet['phase']}/{packet['packet_id']}/"
@@ -1273,7 +1344,7 @@ def seal_phase_settlement(
 
 def _load_phase_settlement(
     path, packet_path, result_path, packet, records, *, plan=None,
-    ledger_path=None,
+    ledger_path=None, physical_run_root=None,
 ):
     value = json.loads(Path(path).read_text(encoding="utf-8"))
     body = {key: item for key, item in value.items() if key != "settlement_id"}
@@ -1315,7 +1386,9 @@ def _load_phase_settlement(
     ):
         raise ValueError("Invalid settlement ledger binding or cumulative state")
     if plan is not None:
-        formal = verify_plan_api_ledger(plan, ledger_path)["contract"]
+        formal = verify_plan_api_ledger(
+            plan, ledger_path, physical_run_root=physical_run_root,
+        )["contract"]
         expected_binding = {
             "ledger_id": formal["ledger_id"],
             "plan_sha256": formal["plan_sha256"],

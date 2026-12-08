@@ -18,7 +18,7 @@ from prism.graph_dpo.api_dispatch import (
 from prism.graph_dpo.api_labeling import canonical_observation_id
 from prism.graph_dpo.api_runner import API_KEY_ENV
 from prism.graph_dpo.config import load_config
-from prism.graph_dpo.orchestrator import build_plan
+from prism.graph_dpo.orchestrator import build_plan, hash_json
 
 
 POOL_SHA = "b" * 64
@@ -202,6 +202,208 @@ def test_formal_dispatch_is_plan_bound_and_uses_one_shared_ledger(
         )
 
 
+def test_physical_mirror_preserves_logical_ledger_identity(tmp_path):
+    logical_root = "/online1/unit/formal-graph-dpo"
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=logical_root)
+    mirror_a = (tmp_path / "mirror-a").resolve()
+    mirror_b = (tmp_path / "mirror-b").resolve()
+
+    first = api_dispatch.initialize_plan_api_ledger(
+        plan, physical_run_root=mirror_a,
+    )
+    second = api_dispatch.initialize_plan_api_ledger(
+        plan, physical_run_root=mirror_b,
+    )
+
+    assert first["contract"] == second["contract"]
+    assert first["contract"]["run_root"] == logical_root
+    assert first["contract"]["ledger_path"] == (
+        f"{logical_root}/labels/api_budget.sqlite"
+    )
+    assert first["contract"]["sidecar_path"] == (
+        f"{logical_root}/labels/api_budget.contract.json"
+    )
+    assert (mirror_a / "labels" / "api_budget.sqlite").is_file()
+    assert (mirror_b / "labels" / "api_budget.sqlite").is_file()
+    assert api_dispatch.verify_plan_api_ledger(
+        plan, physical_run_root=mirror_a,
+    )["contract"]["ledger_id"] == first["contract"]["ledger_id"]
+
+
+def test_formal_authorization_and_dispatch_use_physical_mirror(
+    tmp_path, monkeypatch,
+):
+    logical_root = "/online1/unit/formal-graph-dpo"
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=logical_root)
+    mirror = (tmp_path / "mirror").resolve()
+    api_dispatch.initialize_plan_api_ledger(plan, physical_run_root=mirror)
+    packet_path = mirror / "labels" / "pilot" / "packet.json"
+    packet_path.parent.mkdir(parents=True)
+    packet_path.write_text("{}", encoding="utf-8")
+    packet = {
+        "phase": "pilot",
+        "packet_id": "d" * 64,
+        "contexts": [{} for _ in range(1024)],
+    }
+    monkeypatch.setattr(api_dispatch, "load_label_packet", lambda _: packet)
+    import prism.graph_dpo.dependency_audit as dependency_audit
+    dependency_calls = []
+
+    def fake_dependencies(*args, **kwargs):
+        dependency_calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        dependency_audit, "verify_stage_dependency_outputs", fake_dependencies,
+    )
+    authorization = api_dispatch.make_plan_api_authorization(
+        plan,
+        "pilot",
+        {},
+        authority_note="Explicit local mirror paid API authority",
+        nonce="local-mirror-unit-test-0001",
+        physical_run_root=mirror,
+    )
+    assert authorization["run_root"] == logical_root
+    assert authorization["physical_run_root"] == str(mirror)
+    assert authorization["shared_ledger_path"] == str(
+        mirror / "labels" / "api_budget.sqlite"
+    )
+    captured = {}
+
+    def fake_dispatch(packet_file, ledger, results, **kwargs):
+        captured.update(
+            packet=Path(packet_file),
+            ledger=Path(ledger),
+            results=Path(results),
+            kwargs=kwargs,
+        )
+        return {"packet_id": packet["packet_id"], "network_calls_started": False}
+
+    monkeypatch.setattr(api_dispatch, "dispatch_label_packet", fake_dispatch)
+    result = api_dispatch.dispatch_plan_label_phase(
+        plan,
+        "pilot",
+        {},
+        execute=True,
+        api_authorization=authorization,
+        authorization_token=authorization["authorization_sha256"],
+        physical_run_root=mirror,
+    )
+    assert captured["packet"] == packet_path
+    assert captured["ledger"] == mirror / "labels" / "api_budget.sqlite"
+    assert captured["results"] == mirror / "labels" / "pilot" / "results.jsonl"
+    assert result["logical_run_root"] == logical_root
+    assert result["physical_run_root"] == str(mirror)
+    assert len(dependency_calls) == 2
+    assert all(call["physical_run_root"] == mirror for call in dependency_calls)
+
+
+@pytest.mark.parametrize("physical_run_root", ["relative-mirror", None])
+def test_invalid_or_missing_physical_mirror_fails_before_key_read(
+    tmp_path, physical_run_root,
+):
+    plan = build_plan(
+        load_config(CONTINUATION_CONFIG),
+        run_root="/online1/unit/formal-graph-dpo",
+    )
+    mirror = (
+        physical_run_root
+        if physical_run_root is not None
+        else (tmp_path / "missing-mirror").resolve()
+    )
+    expected = ValueError if physical_run_root is not None else FileNotFoundError
+    with pytest.raises(expected, match="absolute native path|has not been initialized"):
+        api_dispatch.dispatch_plan_label_phase(
+            plan,
+            "pilot",
+            {},
+            execute=True,
+            environ=NoCredentialRead(),
+            physical_run_root=mirror,
+        )
+
+
+def test_existing_mirror_for_another_plan_fails_before_key_read(tmp_path):
+    config = load_config(CONTINUATION_CONFIG)
+    original = build_plan(config, run_root="/online1/unit/formal-plan-a")
+    other = build_plan(config, run_root="/online1/unit/formal-plan-b")
+    mirror = (tmp_path / "mirror").resolve()
+    api_dispatch.initialize_plan_api_ledger(
+        original, physical_run_root=mirror,
+    )
+    with pytest.raises(ValueError, match="sidecar changed"):
+        api_dispatch.dispatch_plan_label_phase(
+            other,
+            "pilot",
+            {},
+            execute=True,
+            environ=NoCredentialRead(),
+            physical_run_root=mirror,
+        )
+
+
+def test_outside_mirror_receipt_fails_before_key_read(tmp_path):
+    logical_root = "/online1/unit/formal-graph-dpo"
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=logical_root)
+    mirror = (tmp_path / "mirror").resolve()
+    api_dispatch.initialize_plan_api_ledger(plan, physical_run_root=mirror)
+    export_spec = next(
+        spec for spec in plan["stages"]
+        if spec["stage"] == "pilot_label_export"
+    )
+    receipt_body = {
+        "protocol": "graph_dpo_stage_receipt_v1",
+        "status": "complete",
+        "stage": "pilot_label_export",
+        "plan_sha256": plan["plan_sha256"],
+        "stage_contract_sha256": export_spec["contract_sha256"],
+        "dependency_receipts": {"warmup_manifest": "f" * 64},
+        "input_sha256": {},
+        "output_sha256": {
+            "/online1/unit/outside/packet.json": "0" * 64,
+        },
+    }
+    receipt = {
+        **receipt_body,
+        "receipt_sha256": hash_json(receipt_body),
+    }
+    completed = {
+        "pilot_label_export": receipt,
+        "warmup_manifest": {"receipt_sha256": "f" * 64},
+    }
+    with pytest.raises(ValueError, match="outside the logical plan run_root"):
+        api_dispatch.dispatch_plan_label_phase(
+            plan,
+            "pilot",
+            completed,
+            execute=True,
+            environ=NoCredentialRead(),
+            physical_run_root=mirror,
+        )
+
+
+@pytest.mark.parametrize("command", ["label-authorize", "plan-label-dispatch"])
+def test_formal_label_cli_accepts_physical_run_root(command):
+    from prism.graph_dpo.cli import _parser
+
+    arguments = [
+        command,
+        "--plan", "plan.json",
+        "--phase", "pilot",
+        "--receipts-dir", "receipts",
+        "--physical-run-root", r"C:\mirror\formal-run",
+    ]
+    if command == "label-authorize":
+        arguments.extend([
+            "--authority-note", "Explicit paid local mirror authorization",
+            "--nonce", "local-mirror-cli-test",
+            "--output", "authorization.json",
+        ])
+    args = _parser().parse_args(arguments)
+    assert args.physical_run_root == r"C:\mirror\formal-run"
+
+
 @pytest.mark.parametrize("missing", ["ledger", "sidecar"])
 def test_formal_ledger_pair_cannot_be_recreated_after_packet(
         tmp_path, missing):
@@ -234,6 +436,54 @@ def test_blank_replacement_db_cannot_reuse_formal_sidecar(tmp_path):
     api_dispatch.create_budget(ledger)
     with pytest.raises(ValueError, match="DB identity"):
         api_dispatch.verify_plan_api_ledger(plan)
+
+
+def test_pilot_settlement_verification_uses_physical_mirror(tmp_path):
+    logical_root = "/online1/unit/formal-graph-dpo"
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=logical_root)
+    mirror = (tmp_path / "mirror").resolve()
+    api_dispatch.initialize_plan_api_ledger(plan, physical_run_root=mirror)
+    packet_path = mirror / "labels" / "pilot" / "packet.json"
+    packet = export_label_packet(
+        packet_path,
+        pool_sha256=POOL_SHA,
+        phase="pilot",
+        edges=[[0, 0, 1]],
+        observation_ids=[canonical_observation_id(
+            POOL_SHA,
+            [0, 0, 1],
+            phase="pilot",
+            namespace_sha256="7" * 64,
+            occurrence_index=0,
+        )],
+        prompt_records=prompt_records(),
+    )
+    ledger = mirror / "labels" / "api_budget.sqlite"
+    results = mirror / "labels" / "pilot" / "results.jsonl"
+    dispatch_label_packet(
+        packet_path,
+        ledger,
+        results,
+        execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "B"]),
+        expected_packet_id=packet["packet_id"],
+    )
+    settlement = seal_phase_settlement(
+        packet_path,
+        results,
+        ledger,
+        mirror / "labels" / "pilot" / "settlement.json",
+        plan=plan,
+        physical_run_root=mirror,
+    )
+    assert settlement["ledger_binding"]["ledger_path"] == (
+        f"{logical_root}/labels/api_budget.sqlite"
+    )
+    verified = api_dispatch.verify_pilot_settlement_in_shared_ledger(
+        plan, physical_run_root=mirror,
+    )
+    assert verified["settlement_id"] == settlement["settlement_id"]
 
 
 def test_pilot_settlement_remains_in_same_cumulative_ledger_for_main(tmp_path):

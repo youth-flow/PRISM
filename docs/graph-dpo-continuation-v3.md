@@ -74,4 +74,14 @@ stage 依赖 `main_occurrence_manifests`，从而在加载前复验 direct-depen
 3. `--execute` 同时需要 authorization 文件及其精确 token；pilot 与 main 共用同一 USD ledger；
 4. phase 完成后必须由 packet、results 和 ledger 生成不可变 settlement，才能 import labels。
 
+### Windows 本机 physical mirror
+
+在 Windows 上执行 plan-bound API gate 时，formal plan、ledger contract 与 receipts 仍始终绑定集群
+上的逻辑 POSIX `run_root`；`--physical-run-root` 只把这些逻辑路径映射到一份字节完全一致的本机
+镜像。authorization 同时绑定 logical root 与解析后的 physical root，不能换用另一份镜像。
+
+所有 receipt 输出都必须位于逻辑 `run_root` 内，并在对应 physical mirror 中重新计算 SHA-256；
+越界路径、缺失文件或内容变化均 fail-closed。付费执行前必须先在同一镜像上 dry-run。API key 不得
+写入 repository、authorization、命令行或日志，只能在执行进程内从本机受保护凭据临时注入。
+
 以上 gate 只定义可审计的执行入口，不代表已经发起任何网络请求或花费。
