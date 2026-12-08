@@ -55,8 +55,14 @@ CONTINUATION_SOURCE = {
     "source_candidate_pool_dag_receipt_sha256": (
         "9445726cb1c584d0256df882b786836adba46a8c5f27fb6653a664e68a3e0231"
     ),
+    "source_candidate_pool_dag_receipt_file_sha256": (
+        "2e55a4db1248b762cd7ce3fa44ceafa6cdd150eef85becb8f570c66d408ad9f2"
+    ),
     "source_candidate_pool_internal_receipt_sha256": (
         "575d0972581e1f3ff5f21e2b3c34982787ad5f9f6bdccb73443656f0d1ba6493"
+    ),
+    "source_candidate_pool_internal_receipt_file_sha256": (
+        "bccdae82c1ea5f3346ebe65451983e1762df2646266de7c1c8cc508e6e061855"
     ),
     "source_pool_sha256": (
         "15539ea0fc634efe9fe876ee6a1701e102459761ea65ccae067c406e584a8d22"
@@ -339,7 +345,9 @@ def validate(config):
             "source_profile_file_sha256", "source_authorization_sha256",
             "source_authorization_file_sha256", "source_manifest_sha256",
             "source_candidate_pool_dag_receipt_sha256",
+            "source_candidate_pool_dag_receipt_file_sha256",
             "source_candidate_pool_internal_receipt_sha256",
+            "source_candidate_pool_internal_receipt_file_sha256",
             "source_pool_sha256",
         )
         if (continuation.get("protocol") != "graph_dpo_candidate_pool_handoff_v1"

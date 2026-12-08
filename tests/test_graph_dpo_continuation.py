@@ -100,6 +100,12 @@ def _synthetic_handoff(run_root, config, *, source_manifest_sha256=None):
         "source_candidate_pool_internal_receipt_sha256": continuation[
             "source_candidate_pool_internal_receipt_sha256"
         ],
+        "source_candidate_pool_dag_receipt_file_sha256": continuation[
+            "source_candidate_pool_dag_receipt_file_sha256"
+        ],
+        "source_candidate_pool_internal_receipt_file_sha256": continuation[
+            "source_candidate_pool_internal_receipt_file_sha256"
+        ],
         "source_pool_sha256": continuation["source_pool_sha256"],
         "copied_output_sha256": copied,
         "import_cutoff_stage": "candidate_pool_merge",
@@ -127,10 +133,10 @@ def _synthetic_handoff(run_root, config, *, source_manifest_sha256=None):
             "source_authorization_file_sha256"
         ],
         str(source / "receipts" / "candidate_pool_merge.json"): continuation[
-            "source_candidate_pool_dag_receipt_sha256"
+            "source_candidate_pool_dag_receipt_file_sha256"
         ],
         str(source / "candidate_pool" / "receipt.json"): continuation[
-            "source_candidate_pool_internal_receipt_sha256"
+            "source_candidate_pool_internal_receipt_file_sha256"
         ],
     }
     inputs.update({
@@ -147,6 +153,12 @@ def _synthetic_handoff(run_root, config, *, source_manifest_sha256=None):
             "source_pool_sha256": continuation["source_pool_sha256"],
             "source_candidate_pool_dag_receipt_sha256": continuation[
                 "source_candidate_pool_dag_receipt_sha256"
+            ],
+            "source_candidate_pool_dag_receipt_file_sha256": continuation[
+                "source_candidate_pool_dag_receipt_file_sha256"
+            ],
+            "source_candidate_pool_internal_receipt_file_sha256": continuation[
+                "source_candidate_pool_internal_receipt_file_sha256"
             ],
             "provenance_sha256": provenance["provenance_sha256"],
         },
@@ -175,8 +187,22 @@ def test_committed_continuation_contract_pins_real_archive_and_occurrences():
     assert continuation["source_candidate_pool_dag_receipt_sha256"] == (
         "9445726cb1c584d0256df882b786836adba46a8c5f27fb6653a664e68a3e0231"
     )
+    assert continuation["source_candidate_pool_dag_receipt_file_sha256"] == (
+        "2e55a4db1248b762cd7ce3fa44ceafa6cdd150eef85becb8f570c66d408ad9f2"
+    )
     assert continuation["source_candidate_pool_internal_receipt_sha256"] == (
         "575d0972581e1f3ff5f21e2b3c34982787ad5f9f6bdccb73443656f0d1ba6493"
+    )
+    assert continuation[
+        "source_candidate_pool_internal_receipt_file_sha256"
+    ] == "bccdae82c1ea5f3346ebe65451983e1762df2646266de7c1c8cc508e6e061855"
+    assert (
+        continuation["source_candidate_pool_dag_receipt_sha256"]
+        != continuation["source_candidate_pool_dag_receipt_file_sha256"]
+    )
+    assert (
+        continuation["source_candidate_pool_internal_receipt_sha256"]
+        != continuation["source_candidate_pool_internal_receipt_file_sha256"]
     )
     if ARCHIVE_CONTROLS.is_dir():
         assert digest(ARCHIVE_CONTROLS / "plan.json") == continuation[
@@ -264,6 +290,33 @@ def test_downstream_handoff_verification_needs_only_new_root(tmp_path):
     assert verify_handoff_pool(pool, config)["stage"] == HANDOFF_STAGE
     (pool / "pool.npz").write_bytes(b"changed")
     with pytest.raises(ValueError, match="output changed"):
+        verify_handoff_pool(pool, config)
+
+
+@pytest.mark.parametrize("receipt_kind", ["dag", "internal"])
+def test_downstream_handoff_rejects_logical_id_in_physical_hash_table(
+        tmp_path, receipt_kind):
+    config = load_config(CONFIG)
+    pool = _synthetic_handoff(tmp_path, config)
+    continuation = config["continuation"]
+    source = Path(continuation["source_run_root"])
+    if receipt_kind == "dag":
+        path = source / "receipts" / "candidate_pool_merge.json"
+        logical = continuation["source_candidate_pool_dag_receipt_sha256"]
+    else:
+        path = source / "candidate_pool" / "receipt.json"
+        logical = continuation["source_candidate_pool_internal_receipt_sha256"]
+    receipt_path = pool / "receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["input_sha256"][str(path)] = logical
+    receipt["receipt_sha256"] = _hash_json({
+        key: value for key, value in receipt.items()
+        if key != "receipt_sha256"
+    })
+    receipt_path.write_text(
+        json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="archived-input binding changed"):
         verify_handoff_pool(pool, config)
 
 

@@ -207,6 +207,9 @@ def _verify_source_chain(config, source_root, source_plan, source_profile):
     if terminal["receipt_sha256"] != continuation[
             "source_candidate_pool_dag_receipt_sha256"]:
         raise ValueError("Archived candidate-pool DAG receipt changed")
+    if digest(receipt_root / "candidate_pool_merge.json") != continuation[
+            "source_candidate_pool_dag_receipt_file_sha256"]:
+        raise ValueError("Archived candidate-pool DAG receipt file changed")
 
     prompts = Path(source_root) / "data" / "prompts" / "receipt.json"
     rollout = Path(source_root) / "candidate_pool" / "shards"
@@ -223,6 +226,9 @@ def _verify_source_chain(config, source_root, source_plan, source_profile):
     if pool_internal["receipt_sha256"] != continuation[
             "source_candidate_pool_internal_receipt_sha256"]:
         raise ValueError("Archived internal pool receipt changed")
+    if digest(pool_receipt) != continuation[
+            "source_candidate_pool_internal_receipt_file_sha256"]:
+        raise ValueError("Archived internal pool receipt file changed")
     manifest = read_json(Path(source_root) / "candidate_pool" / "manifest.json")
     if manifest.get("pool_sha256") != continuation["source_pool_sha256"]:
         raise ValueError("Archived candidate pool identity changed")
@@ -293,6 +299,12 @@ def materialize_candidate_pool_handoff(config, source_root, destination_root):
         "source_candidate_pool_internal_receipt_sha256": internal_receipt[
             "receipt_sha256"
         ],
+        "source_candidate_pool_dag_receipt_file_sha256": digest(
+            source / "receipts" / "candidate_pool_merge.json"
+        ),
+        "source_candidate_pool_internal_receipt_file_sha256": digest(
+            source / "candidate_pool" / "receipt.json"
+        ),
         "source_pool_sha256": pool_manifest["pool_sha256"],
         "copied_output_sha256": copied,
         "import_cutoff_stage": "candidate_pool_merge",
@@ -324,6 +336,12 @@ def materialize_candidate_pool_handoff(config, source_root, destination_root):
             "source_candidate_pool_dag_receipt_sha256": dag_receipts[
                 "candidate_pool_merge"
             ]["receipt_sha256"],
+            "source_candidate_pool_dag_receipt_file_sha256": digest(
+                source / "receipts" / "candidate_pool_merge.json"
+            ),
+            "source_candidate_pool_internal_receipt_file_sha256": digest(
+                source / "candidate_pool" / "receipt.json"
+            ),
             "provenance_sha256": provenance["provenance_sha256"],
         },
     }
@@ -353,7 +371,17 @@ def verify_handoff_pool(pool_dir, config):
                != config["continuation"]["source_pool_sha256"]
             or receipt.get("metadata", {}).get(
                 "source_candidate_pool_dag_receipt_sha256"
-            ) != config["continuation"]["source_candidate_pool_dag_receipt_sha256"]):
+            ) != config["continuation"]["source_candidate_pool_dag_receipt_sha256"]
+            or receipt.get("metadata", {}).get(
+                "source_candidate_pool_dag_receipt_file_sha256"
+            ) != config["continuation"][
+                "source_candidate_pool_dag_receipt_file_sha256"
+            ]
+            or receipt.get("metadata", {}).get(
+                "source_candidate_pool_internal_receipt_file_sha256"
+            ) != config["continuation"][
+                "source_candidate_pool_internal_receipt_file_sha256"
+            ]):
         raise ValueError("Invalid continuation candidate-pool handoff receipt")
     outputs = receipt.get("output_sha256")
     expected_payloads = {
@@ -395,10 +423,10 @@ def verify_handoff_pool(pool_dir, config):
             "source_authorization_file_sha256"
         ],
         str(source / "receipts" / "candidate_pool_merge.json"): continuation[
-            "source_candidate_pool_dag_receipt_sha256"
+            "source_candidate_pool_dag_receipt_file_sha256"
         ],
         str(source / "candidate_pool" / "receipt.json"): continuation[
-            "source_candidate_pool_internal_receipt_sha256"
+            "source_candidate_pool_internal_receipt_file_sha256"
         ],
     }
     expected_inputs.update({
@@ -441,6 +469,13 @@ def verify_handoff_pool(pool_dir, config):
                != continuation["source_candidate_pool_dag_receipt_sha256"]
             or provenance.get("source_candidate_pool_internal_receipt_sha256")
                != continuation["source_candidate_pool_internal_receipt_sha256"]
+            or provenance.get("source_candidate_pool_dag_receipt_file_sha256")
+               != continuation["source_candidate_pool_dag_receipt_file_sha256"]
+            or provenance.get(
+                "source_candidate_pool_internal_receipt_file_sha256"
+            ) != continuation[
+                "source_candidate_pool_internal_receipt_file_sha256"
+            ]
             or provenance.get("source_pool_sha256")
                != continuation["source_pool_sha256"]
             or provenance.get("copied_output_sha256") != {
