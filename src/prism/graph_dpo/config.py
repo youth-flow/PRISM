@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 import yaml
@@ -17,6 +17,50 @@ SUBSETS = {
     "helpful-online",
     "helpful-rejection-sampled",
     "harmless-base",
+}
+CONTINUATION_SOURCE = {
+    "source_profile_filename": "profile.json",
+    "source_run_root": (
+        "/online1/yangyanxin/yangyanxin/prism-graph-dpo/runs/"
+        "graph-dpo-20261208-9a5c06a"
+    ),
+    "source_commit": "9a5c06adacb90ff47a0ab0f8a997b93323255845",
+    "source_plan_sha256": (
+        "f5d65dc92080fc3c1ff874649c7de45b9bb3c077fc83c98ef591e95af1e942ee"
+    ),
+    "source_plan_file_sha256": (
+        "62d7db4569fab3021b867e3229eaa5b580c59386c7252855d22a1d556e55274d"
+    ),
+    "source_config_sha256": (
+        "da8e31d633b3424fb8b25ba0258a3058b536b860316ffa6da4c7b77caae9dcf9"
+    ),
+    "source_config_file_sha256": (
+        "e8d4c26c4057b022d09fcf3a53064241654bf94247295c9f2d6a99412b8a2a36"
+    ),
+    "source_profile_sha256": (
+        "b39060953023b84e79718fdd42c0393a69ef512c54f06d6880fb9ef964e1fb7a"
+    ),
+    "source_profile_file_sha256": (
+        "a5d9de3ce744356dbadf3c3f3e9cb33ccf2d8cbc9b8c6e4073dfe7a5647751f1"
+    ),
+    "source_authorization_sha256": (
+        "3a2098f1e2d6a27e89e72797a74a39db32635abb0351ec9004082bcf8e44deab"
+    ),
+    "source_authorization_file_sha256": (
+        "d1a8114f8b092a5cc60ccaae503e1b78cfe86c2aead0a4a908debd879b69a983"
+    ),
+    "source_manifest_sha256": (
+        "3d1b5e4625b2656a239abbf189e43672d094063f9474de7657ebe97836cf51d7"
+    ),
+    "source_candidate_pool_dag_receipt_sha256": (
+        "9445726cb1c584d0256df882b786836adba46a8c5f27fb6653a664e68a3e0231"
+    ),
+    "source_candidate_pool_internal_receipt_sha256": (
+        "bccdae82c1ea5f3346ebe65451983e1762df2646266de7c1c8cc508e6e061855"
+    ),
+    "source_pool_sha256": (
+        "15539ea0fc634efe9fe876ee6a1701e102459761ea65ccae067c406e584a8d22"
+    ),
 }
 
 
@@ -34,13 +78,19 @@ def validate(config):
     """Validate the frozen comparison contract without authorizing execution."""
     if not isinstance(config, dict):
         raise ValueError("Graph-DPO configuration must be a mapping")
-    if (config.get("schema_version") != 2
-            or config.get("protocol") != "hh_fixed_pool_graph_dpo_v2"):
-        raise ValueError("Expected the adaptive-vs-direct fixed-pool graph-DPO v2 protocol")
+    identity = config.get("schema_version"), config.get("protocol")
+    if identity not in {
+        (2, "hh_fixed_pool_graph_dpo_v2"),
+        (3, "hh_fixed_pool_graph_dpo_continuation_v3"),
+    }:
+        raise ValueError("Expected a supported fixed-pool graph-DPO protocol")
+    continuation_v3 = identity[0] == 3
     required = (
         "execution", "model", "data", "candidate_pool", "budget", "methods",
         "uniform_design", "graph_design", "han_goyal_ma_v2", "labels", "dpo",
     )
+    if continuation_v3:
+        required += ("eligibility", "continuation")
     if any(not isinstance(config.get(section), dict) for section in required):
         raise ValueError("Graph-DPO configuration is missing a required section")
 
@@ -110,14 +160,26 @@ def validate(config):
         raise ValueError("This pilot freezes n1=1024 and n2=8192")
     if not math.isclose(budget.get("pilot_fraction", -1), 1 / 9, rel_tol=0, abs_tol=1e-15):
         raise ValueError("The pilot fraction must be n1/N=1/9")
+    expected_sampling = (
+        (True, True, "graph_dpo_mixed_size_common_uniform_with_replacement_v4")
+        if continuation_v3 else
+        (False, True, "graph_dpo_mixed_size_common_gumbel_v2")
+    )
     if (budget.get("pilot_role") != "adaptive_ours_warmup_only"
             or budget.get("design_ignores_pilot_data") is not True
             or budget.get("pilot_edges_returned_to_pool") is not True
-            or budget.get("main_sampling_replacement") is not False
-            or budget.get("main_same_gumbel_keys_across_methods") is not True
-            or budget.get("main_joint_sampling_protocol")
-               != "graph_dpo_mixed_size_common_gumbel_v2"):
+            or (
+                budget.get("main_sampling_replacement"),
+                budget.get("main_same_random_numbers_across_methods",
+                           budget.get("main_same_gumbel_keys_across_methods")),
+                budget.get("main_joint_sampling_protocol"),
+            ) != expected_sampling):
         raise ValueError("Only ours may use n1 as warmup; main designs remain offset-free")
+    if continuation_v3 and (
+        budget.get("main_occurrences") != 26624
+        or budget.get("independent_label_observations") != 27648
+    ):
+        raise ValueError("Continuation v3 freezes 26,624 main and 27,648 total occurrences")
 
     methods = config["methods"]
     if methods.get("names") != ["pilot_graph", "han_goyal_ma_v2_global", "uniform_global"]:
@@ -134,7 +196,18 @@ def validate(config):
         raise ValueError("Freeze one adaptive two-stage arm and two direct N-sample baselines")
 
     uniform = config["uniform_design"]
-    if (uniform.get("distribution") != "global_uniform_all_edges"
+    if continuation_v3:
+        if (uniform.get("distribution") != "global_uniform_eligible_edges"
+                or uniform.get("eligible_edge_count") != 15331
+                or not math.isclose(
+                    uniform.get("edge_probability", -1), 1 / 15331,
+                    rel_tol=0, abs_tol=1e-18,
+                )
+                or uniform.get("sample_size") != budget["direct_preferences"]
+                or uniform.get("sampling") != "categorical_with_replacement_common_uniform_v1"
+                or uniform.get("same_uniform_draws_as_other_methods") is not True):
+            raise ValueError("Continuation uniform must cover exactly the eligible edge set")
+    elif (uniform.get("distribution") != "global_uniform_all_edges"
             or not math.isclose(uniform.get("edge_probability", -1), 1 / expected_edges,
                                 rel_tol=0, abs_tol=1e-18)
             or uniform.get("sample_size") != budget["direct_preferences"]
@@ -153,6 +226,24 @@ def validate(config):
         raise ValueError("Graph design must use local solves, square-root allocation, and no n1 offset")
 
     baseline = config["han_goyal_ma_v2"]
+    solver_contract = (
+        {
+            "solver": "normalized_nonnegative_lbfgsb",
+            "solver_initialization": "uniform_eligible",
+            "solver_step_rule": "lbfgsb_nonnegative_normalized_coordinates",
+            "solver_max_iter": 1000,
+            "solver_acceptance": "fresh_original_simplex_frank_wolfe_dual_gap",
+            "sampling": "categorical_with_replacement_common_uniform_v1",
+        }
+        if continuation_v3 else
+        {
+            "solver": "frank_wolfe",
+            "solver_initialization": "uniform",
+            "solver_step_rule": "open_loop_with_monotone_backtracking",
+            "solver_max_iter": 1000,
+            "sampling": "weighted_without_replacement_gumbel_v1",
+        }
+    )
     if (baseline.get("implementation")
             != "appendix_f2_global_budget_adapted_to_k_candidate_pool"
             or baseline.get("variant") != "loglinear_pca"
@@ -166,18 +257,31 @@ def validate(config):
                != "prompt_centered_reference_sequence_logp"
             or baseline.get("surrogate_ridge_alpha") != 0.001
             or baseline.get("design_ridge") != 0.001
-            or baseline.get("solver") != "frank_wolfe"
-            or baseline.get("solver_initialization") != "uniform"
-            or baseline.get("solver_step_rule") != "open_loop_with_monotone_backtracking"
-            or baseline.get("solver_max_iter") != 1000
+            or any(baseline.get(key) != value for key, value in solver_contract.items())
             or baseline.get("solver_relative_gap") != 1.0e-6
-            or baseline.get("sample_size") != budget["direct_preferences"]
-            or baseline.get("sampling") != "weighted_without_replacement_gumbel_v1"):
-        raise ValueError("Will-Ma must follow the disclosed v2 Appendix-F implementation")
+            or baseline.get("sample_size") != budget["direct_preferences"]):
+        raise ValueError("Will-Ma must follow the disclosed frozen implementation")
     if baseline.get("reproducibility_status") != "appendix_f_faithful_reimplementation_with_explicit_local_choices":
         raise ValueError("Do not claim an exact reproduction without released implementation details")
 
     labels = config["labels"]
+    occurrence_contract = (
+        {
+            "observation_protocol": "openai_pairwise_abba_occurrence_binary_v2",
+            "main_cross_arm_same_edge": "independent_occurrence_labels",
+            "main_occurrence_deduplicate": False,
+            "max_attempts": 2,
+            "phase_settlement_evidence_required": True,
+            "shared_budget_ledger": "labels/api_budget.sqlite",
+            "worst_case_billed_attempts": 165888,
+        }
+        if continuation_v3 else
+        {
+            "main_cross_arm_same_edge": "shared_label",
+            "main_union_deduplicate": True,
+            "max_attempts": 3,
+        }
+    )
     if (labels.get("provider") != "openai_responses_preference_judge"
             or labels.get("paid_api") is not True
             or labels.get("api") != "responses"
@@ -193,18 +297,65 @@ def validate(config):
             or labels.get("single_tie_resolution") != "decisive_vote"
             or labels.get("conflict_resolution") != "third_strict_binary_adjudication"
             or labels.get("double_tie_resolution") != "third_strict_binary_adjudication"
-            or labels.get("third_adjudication_order") != "method_blind_edge_id_hash"
+            or labels.get("third_adjudication_order") != (
+                "method_blind_observation_id_hash"
+                if continuation_v3 else "method_blind_edge_id_hash"
+            )
             or labels.get("third_adjudication_tie_allowed") is not False
             or labels.get("ours_warmup_and_adaptive_same_edge") != "independent_phase_observations"
-            or labels.get("main_cross_arm_same_edge") != "shared_label"
-            or labels.get("main_union_deduplicate") is not True
+            or any(labels.get(key) != value for key, value in occurrence_contract.items())
             or labels.get("pilot_labeling_precedes_pilot_training") is not True
             or labels.get("main_labeling_after_manifests_frozen") is not True
             or labels.get("usd_soft_stop") != 108.0
             or labels.get("usd_hard_cap") != 120.0
-            or labels.get("max_attempts") != 3
             or labels.get("execution_blocked_until_rotated_key_is_in_environment") is not True):
         raise ValueError("Use the frozen, budget-capped Luna API labeling protocol")
+    if continuation_v3:
+        if (type(labels.get("worst_case_usd")) not in (int, float)
+                or not math.isclose(labels["worst_case_usd"], 102.02112,
+                                    rel_tol=0, abs_tol=1e-9)
+                or labels["worst_case_usd"] >= labels["usd_soft_stop"]):
+            raise ValueError("Continuation API worst case must remain below the soft stop")
+
+        eligibility = config["eligibility"]
+        if eligibility != {
+            "protocol": "graph_dpo_api_distinguishable_edges_v1",
+            "canonical_edges": 15360,
+            "eligible_edges": 15331,
+            "ineligible_edges": 29,
+            "mask_shape": [1024, 15],
+            "mask_dtype": "uint8",
+            "mask_sha256": "b0196cb00df5693cf16bea4530bf7883d708108a93723e3d820011d1a1470063",
+            "invalid_when": "exact_token_sequence_or_exact_stored_string_equal",
+            "normalization": None,
+            "every_prompt_connected": True,
+        }:
+            raise ValueError("Continuation eligibility contract changed")
+        continuation = config["continuation"]
+        required_hashes = (
+            "source_plan_sha256", "source_plan_file_sha256",
+            "source_config_sha256",
+            "source_config_file_sha256", "source_profile_sha256",
+            "source_profile_file_sha256", "source_authorization_sha256",
+            "source_authorization_file_sha256", "source_manifest_sha256",
+            "source_candidate_pool_dag_receipt_sha256",
+            "source_candidate_pool_internal_receipt_sha256",
+            "source_pool_sha256",
+        )
+        if (continuation.get("protocol") != "graph_dpo_candidate_pool_handoff_v1"
+                or continuation.get("source_experiment_protocol")
+                   != "hh_fixed_pool_graph_dpo_v2"
+                or any(continuation.get(key) != value
+                       for key, value in CONTINUATION_SOURCE.items())
+                or not isinstance(continuation.get("source_run_root"), str)
+                or not PurePosixPath(continuation["source_run_root"]).is_absolute()
+                or ".." in PurePosixPath(continuation["source_run_root"]).parts
+                or continuation.get("import_cutoff_stage") != "candidate_pool_merge"
+                or continuation.get("copy_mode") != "byte_exact_new_run_receipt"
+                or continuation.get("later_stage_receipts_forbidden") is not True
+                or any(not re.fullmatch(r"[0-9a-f]{64}", str(continuation.get(key)))
+                       for key in required_hashes)):
+            raise ValueError("Continuation provenance hashes are incomplete or changed")
     dpo = config["dpo"]
     lora, batch = dpo.get("lora"), dpo.get("batch")
     common = dpo.get("common_schedule")

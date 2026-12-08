@@ -69,6 +69,12 @@ def _prompt_records(path):
     return converted
 
 
+def _require_external_authorization_output(path):
+    repository = DEFAULT_CONFIG.parent.parent.resolve()
+    if Path(path).resolve().is_relative_to(repository):
+        raise ValueError("Authorization must be stored outside the repository")
+
+
 def _parser():
     parser = argparse.ArgumentParser(
         description="Graph-DPO DAG and resumable dispatch; activation is hash-bound and explicit"
@@ -148,6 +154,8 @@ def _parser():
     profile.add_argument("--ifeval-input-sha256", required=True)
     profile.add_argument("--ifeval-assets-manifest-sha256", required=True)
     profile.add_argument("--expected-gpu-model", required=True)
+    profile.add_argument("--continuation-source-run-dir")
+    profile.add_argument("--continuation-source-release-dir")
     profile.add_argument("--output", required=True)
 
     dispatch = commands.add_parser(
@@ -167,6 +175,7 @@ def _parser():
     export.add_argument("--pool-sha256", required=True)
     export.add_argument("--phase", choices=("pilot", "main"), required=True)
     export.add_argument("--edges-json", required=True)
+    export.add_argument("--observation-ids-json", required=True)
     export.add_argument("--prompt-records-json", required=True)
     export.add_argument("--packet", required=True)
 
@@ -181,9 +190,38 @@ def _parser():
     label_dispatch.add_argument("--workers", type=int, default=1)
     label_dispatch.add_argument("--execute", action="store_true")
 
+    label_authorize = commands.add_parser(
+        "label-authorize",
+        help="bind one explicit paid authorization to a formal v3 label phase",
+    )
+    label_authorize.add_argument("--plan", required=True)
+    label_authorize.add_argument(
+        "--phase", choices=("pilot", "main"), required=True,
+    )
+    label_authorize.add_argument("--receipts-dir", required=True)
+    label_authorize.add_argument("--authority-note", required=True)
+    label_authorize.add_argument("--nonce", required=True)
+    label_authorize.add_argument("--output", required=True)
+
+    plan_dispatch = commands.add_parser(
+        "plan-label-dispatch",
+        help="dispatch only the formal plan-bound packet and shared USD ledger",
+    )
+    plan_dispatch.add_argument("--plan", required=True)
+    plan_dispatch.add_argument(
+        "--phase", choices=("pilot", "main"), required=True,
+    )
+    plan_dispatch.add_argument("--receipts-dir", required=True)
+    plan_dispatch.add_argument("--api-authorization")
+    plan_dispatch.add_argument("--authorization-token")
+    plan_dispatch.add_argument("--timeout-seconds", type=int, default=180)
+    plan_dispatch.add_argument("--workers", type=int, default=1)
+    plan_dispatch.add_argument("--execute", action="store_true")
+
     label_import = commands.add_parser("label-import", help="validate complete saved labels")
     label_import.add_argument("--packet", required=True)
     label_import.add_argument("--results", required=True)
+    label_import.add_argument("--settlement", required=True)
     label_import.add_argument("--output", required=True)
 
     seal_import = commands.add_parser(
@@ -198,6 +236,7 @@ def _parser():
     seal_import.add_argument("--authorization", required=True)
     seal_import.add_argument("--authorization-token", required=True)
     seal_import.add_argument("--confirm-plan-sha256", required=True)
+    seal_import.add_argument("--ledger")
     seal_import.add_argument("--execute", action="store_true")
 
     seal_evaluation = commands.add_parser(
@@ -240,17 +279,22 @@ def main(argv=None):
 
         if args.command == "label-export":
             from .api_dispatch import export_label_packet
+            edges = read_json(args.edges_json)
+            observation_ids = read_json(args.observation_ids_json)
             value = export_label_packet(
                 args.packet, pool_sha256=args.pool_sha256, phase=args.phase,
-                edges=read_json(args.edges_json),
+                edges=edges, observation_ids=observation_ids,
                 prompt_records=_prompt_records(args.prompt_records_json),
             )
             _print(value)
             return value
         if args.command == "label-dispatch":
             from .api_dispatch import dispatch_label_packet
-            if args.execute and not args.expected_packet_id:
-                parser.error("label-dispatch --execute requires --expected-packet-id")
+            if args.execute:
+                parser.error(
+                    "generic label-dispatch cannot execute paid calls; use "
+                    "plan-label-dispatch"
+                )
             value = dispatch_label_packet(
                 args.packet, args.ledger, args.results, execute=args.execute,
                 expected_packet_id=args.expected_packet_id,
@@ -258,9 +302,44 @@ def main(argv=None):
             )
             _print(value)
             return value
+        if args.command == "label-authorize":
+            from .api_dispatch import make_plan_api_authorization
+            _require_external_authorization_output(args.output)
+            plan = validate_plan(read_json(args.plan))
+            value = make_plan_api_authorization(
+                plan, args.phase, _receipts(args.receipts_dir),
+                authority_note=args.authority_note, nonce=args.nonce,
+            )
+            write_json(args.output, value)
+            _print(value)
+            return value
+        if args.command == "plan-label-dispatch":
+            from .api_dispatch import dispatch_plan_label_phase
+            if args.execute and (
+                not args.api_authorization or not args.authorization_token
+            ):
+                parser.error(
+                    "plan-label-dispatch --execute requires --api-authorization "
+                    "and --authorization-token"
+                )
+            plan = validate_plan(read_json(args.plan))
+            api_authorization = (
+                read_json(args.api_authorization)
+                if args.api_authorization else None
+            )
+            value = dispatch_plan_label_phase(
+                plan, args.phase, _receipts(args.receipts_dir),
+                execute=args.execute, api_authorization=api_authorization,
+                authorization_token=args.authorization_token,
+                timeout_seconds=args.timeout_seconds, workers=args.workers,
+            )
+            _print(value)
+            return value
         if args.command == "label-import":
             from .api_dispatch import import_label_results
-            value = import_label_results(args.packet, args.results, args.output)
+            value = import_label_results(
+                args.packet, args.results, args.settlement, args.output,
+            )
             _print(value)
             return value
         if args.command == "label-status":
@@ -300,6 +379,10 @@ def main(argv=None):
                     args.ifeval_assets_manifest_sha256
                 ),
                 expected_gpu_model=args.expected_gpu_model,
+                continuation_source_run_dir=args.continuation_source_run_dir,
+                continuation_source_release_dir=(
+                    args.continuation_source_release_dir
+                ),
             )
             if Path(args.output).as_posix() != args.profile_path:
                 parser.error("--output must equal the cluster --profile-path")
@@ -309,6 +392,7 @@ def main(argv=None):
 
         plan = validate_plan(read_json(args.plan))
         if args.command == "authorize":
+            _require_external_authorization_output(args.output)
             if args.confirm_plan_sha256 != plan["plan_sha256"]:
                 parser.error("--confirm-plan-sha256 does not match the reviewed DAG")
             if not args.acknowledge_new_experiment or not args.acknowledge_compute_cost:
@@ -320,9 +404,6 @@ def main(argv=None):
                 plan, stages=stages, scopes=args.scope,
                 authority_note=args.authority_note, nonce=args.nonce,
             )
-            repository = DEFAULT_CONFIG.parent.parent.resolve()
-            if Path(args.output).resolve().is_relative_to(repository):
-                parser.error("Execution authorization must be stored outside the repository")
             write_json(args.output, value)
             _print(value)
             return value
@@ -357,6 +438,7 @@ def main(argv=None):
                 authorization_token=args.authorization_token,
                 confirm_plan_sha256=args.confirm_plan_sha256,
                 completed_receipts=_receipts(args.receipts_dir),
+                ledger_path=args.ledger,
             )
             _print(value)
             return value
@@ -402,11 +484,19 @@ def main(argv=None):
                     array_index = int(index)
                 profile = validate_profile(read_json(args.profile))
                 validate_gpu_allocation(plan, args.stage, profile)
-                if args.stage == "preflight":
+                if args.stage in {"preflight", "preflight_new"}:
                     value = execute_preflight(
                         plan, args.config, profile,
                         authorization, token=args.authorization_token,
                         confirm_plan_sha256=args.confirm_plan_sha256,
+                    )
+                elif args.stage == "candidate_pool_handoff_import":
+                    from .continuation import execute_candidate_pool_handoff
+                    value = execute_candidate_pool_handoff(
+                        plan, load_config(args.config), authorization,
+                        authorization_token=args.authorization_token,
+                        confirm_plan_sha256=args.confirm_plan_sha256,
+                        completed_receipts=receipts,
                     )
                 elif args.stage in DPO_STAGES:
                     from .training_runtime import execute_training_stage
@@ -437,7 +527,9 @@ def main(argv=None):
                     )
         _print(value)
         return value
-    except (ValueError, PermissionError, NotImplementedError, OSError) as error:
+    except (
+        ValueError, PermissionError, RuntimeError, NotImplementedError, OSError,
+    ) as error:
         parser.error(str(error))
 
 

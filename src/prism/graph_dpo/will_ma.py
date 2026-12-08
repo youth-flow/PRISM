@@ -125,11 +125,13 @@ def solve_global_design(
     design_ridge=1e-3,
     max_iter=1000,
     relative_gap=1e-6,
+    eligible_mask=None,
 ):
     """Solve the Appendix-F trace proxy on one global edge simplex.
 
-    A deterministic vanilla Frank--Wolfe rule is used.  The open-loop step is
-    backtracked whenever necessary, so the recorded objective is monotone.
+    Normalized nonnegative L-BFGS-B is used only as the search method.
+    Acceptance is based on a fresh objective and original-simplex Frank--Wolfe
+    dual gap recomputed here, never on the coordinate optimizer's status.
     """
     vectors = np.asarray(design_vectors, dtype=np.float64)
     target = np.asarray(information, dtype=np.float64)
@@ -149,45 +151,62 @@ def solve_global_design(
         raise ValueError("relative_gap must be positive and finite")
 
     edge_count = vectors.shape[0]
-    weights = np.full(edge_count, 1 / edge_count, dtype=np.float64)
+    if eligible_mask is None:
+        eligible = np.ones(edge_count, dtype=bool)
+    else:
+        raw_eligible = np.asarray(eligible_mask)
+        if raw_eligible.size != edge_count:
+            raise ValueError("eligible_mask must contain one flag per design vector")
+        if raw_eligible.dtype != np.bool_:
+            if not np.issubdtype(raw_eligible.dtype, np.integer) or not np.all(
+                (raw_eligible == 0) | (raw_eligible == 1)
+            ):
+                raise ValueError("eligible_mask must contain only booleans")
+        eligible = raw_eligible.astype(bool, copy=True).reshape(-1)
+        if not eligible.any():
+            raise ValueError("eligible_mask must retain at least one design vector")
+    from prism.design import joint_design
+
+    reduced_vectors = vectors[eligible]
+    initial = np.full(len(reduced_vectors), 1 / len(reduced_vectors), dtype=np.float64)
+    initial_covariance = np.einsum(
+        "n,nd,ne->de", initial, reduced_vectors, reduced_vectors, optimize=True
+    )
+    initial_objective, _ = _criterion(target, initial_covariance, design_ridge)
+    reduced_weights, search = joint_design(
+        reduced_vectors,
+        target,
+        initial,
+        design_ridge,
+        max_iter=max_iter,
+        relative_gap=relative_gap,
+    )
+    weights = np.zeros(edge_count, dtype=np.float64)
+    weights[eligible] = reduced_weights
     covariance = np.einsum("n,nd,ne->de", weights, vectors, vectors, optimize=True)
     objective, inverse = _criterion(target, covariance, design_ridge)
-    history = [objective]
-    gap = np.inf
-    for iteration in range(1, max_iter + 1):
-        sensitivity = inverse @ target @ inverse
-        scores = np.einsum("nd,de,ne->n", vectors, sensitivity, vectors, optimize=True)
-        vertex = int(np.argmax(scores))
-        gradient = -scores
-        gap = float(np.dot(weights, gradient) - gradient[vertex])
-        if gap <= relative_gap * max(1.0, abs(objective)):
-            break
-
-        gamma = 2.0 / (iteration + 2.0)
-        vertex_outer = np.outer(vectors[vertex], vectors[vertex])
-        while gamma >= 2.0 ** -30:
-            candidate_covariance = (1 - gamma) * covariance + gamma * vertex_outer
-            candidate_objective, candidate_inverse = _criterion(
-                target, candidate_covariance, design_ridge
-            )
-            if candidate_objective <= objective + 1e-12 * max(1.0, abs(objective)):
-                break
-            gamma /= 2
-        else:
-            break
-        weights *= 1 - gamma
-        weights[vertex] += gamma
-        covariance = candidate_covariance
-        objective, inverse = candidate_objective, candidate_inverse
-        history.append(objective)
+    sensitivity = inverse @ target @ inverse
+    scores = np.einsum("nd,de,ne->n", vectors, sensitivity, vectors, optimize=True)
+    average_score = float(np.dot(weights[eligible], scores[eligible]))
+    gap = max(0.0, float(scores[eligible].max() - average_score))
+    relative = gap / max(1.0, abs(objective))
 
     return {
         "weights": weights,
         "objective": objective,
-        "initial_objective": history[0],
-        "iterations": len(history) - 1,
-        "relative_dual_gap": gap / max(1.0, abs(objective)),
-        "objective_history": history,
-        "solver": "deterministic_frank_wolfe_open_loop_with_monotone_backtracking_v1",
+        "initial_objective": initial_objective,
+        "iterations": search["iterations"],
+        "evaluations": search["evaluations"],
+        "relative_dual_gap": relative,
+        "objective_history": [
+            initial_objective,
+            *[item["objective"] for item in search["history"]],
+            objective,
+        ],
+        "float_positive_support": int(np.count_nonzero(weights > 0)),
+        "converged": bool(relative <= relative_gap),
+        "certificate": "fresh_original_simplex_frank_wolfe_dual_gap",
+        "solver": "normalized_nonnegative_lbfgsb_with_fresh_fw_certificate_v1",
+        "search_optimizer_message": search["optimizer_message"],
         "design_ridge": float(design_ridge),
     }

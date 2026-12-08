@@ -47,22 +47,28 @@ def test_three_arms_use_prompt_major_flatten_and_identical_edge_keys():
     assert receipt["sizes_by_method"] == sizes()
     for method in METHODS:
         arm_receipt = result["arms"][method]["sampling_receipt"]
-        assert arm_receipt["common_gumbel_keys_sha256"] == receipt["common_gumbel_keys_sha256"]
+        assert arm_receipt["common_uniform_draws_sha256"] == receipt["common_uniform_draws_sha256"]
         assert arm_receipt["canonical_edge_order_sha256"] == receipt["canonical_edge_order_sha256"]
         indices = result["arms"][method]["edge_indices"]
-        assert len(indices) == len(set(indices.tolist())) == sizes()[method]
+        assert len(indices) == sizes()[method]
+        assert arm_receipt["with_replacement"] is True
+        assert arm_receipt["independent_draws_within_arm"] is True
 
 
-def test_rankings_reuse_the_exact_full_edge_gumbel_vector():
+def test_arms_reuse_the_exact_common_uniform_draw_prefix():
     result, graph, ma, uniform = fixture(ours=7, direct=9)
-    keys = np.random.default_rng(11).gumbel(size=18)
+    draws = np.random.default_rng(11).random(9)
     distributions = (graph.reshape(-1), ma, uniform)
     for method, weights in zip(METHODS, distributions):
-        expected = np.argsort(-(np.log(weights) + keys), kind="stable")[:sizes()[method]]
+        cdf = np.cumsum(weights)
+        cdf[-1] = 1.0
+        expected = np.searchsorted(
+            cdf, draws[:sizes()[method]], side="right",
+        )
         np.testing.assert_array_equal(result["arms"][method]["edge_indices"], expected)
 
 
-def test_zero_support_still_uses_edge_keyed_noise_and_checks_support():
+def test_zero_support_is_never_selected_and_small_support_can_repeat():
     edges, uniform = uniform_global_design(2, 3)
     graph = np.full((2, 3), 1 / 6)
     ma = np.array([.5, .0, .0, .25, .25, .0])
@@ -71,13 +77,16 @@ def test_zero_support_still_uses_edge_keyed_noise_and_checks_support():
         candidates_per_prompt=3,
         sizes_by_method=sizes(ours=3, direct=3), seed=11,
     )
-    assert set(result["arms"][METHODS[1]]["edge_indices"]) == {0, 3, 4}
-    with pytest.raises(ValueError, match="insufficient positive support"):
-        sample_three_arms(
-            graph, edges, ma, edges, uniform,
-            candidates_per_prompt=3,
-            sizes_by_method=sizes(ours=3, direct=4), seed=11,
-        )
+    assert set(result["arms"][METHODS[1]]["edge_indices"]) <= {0, 3, 4}
+    repeated = sample_three_arms(
+        graph, edges, ma, edges, uniform,
+        candidates_per_prompt=3,
+        sizes_by_method=sizes(ours=3, direct=20), seed=11,
+    )
+    indices = repeated["arms"][METHODS[1]]["edge_indices"]
+    assert len(indices) == 20
+    assert set(indices) <= {0, 3, 4}
+    assert len(set(indices.tolist())) < len(indices)
 
 
 def test_rejects_wrong_edge_order_and_nonuniform_control():
@@ -115,7 +124,7 @@ def test_joint_receipt_is_deterministic_and_changes_with_seed():
         graph, edges, ma, edges, uniform,
         candidates_per_prompt=4, sizes_by_method=sizes(), seed=12,
     )
-    assert first["joint_receipt"]["common_gumbel_keys_sha256"] != other["joint_receipt"]["common_gumbel_keys_sha256"]
+    assert first["joint_receipt"]["common_uniform_draws_sha256"] != other["joint_receipt"]["common_uniform_draws_sha256"]
     assert first["joint_receipt"]["joint_sha256"] != other["joint_receipt"]["joint_sha256"]
 
 
@@ -132,6 +141,58 @@ def test_warmup_selects_one_uniform_edge_per_prompt_on_an_independent_stream():
     assert result["sampling_receipt"]["domain_separated_gumbel_keys_sha256"] != hashlib.sha256(
         main_keys.astype("<f8").tobytes()
     ).hexdigest()
+
+
+def test_warmup_and_all_main_arms_share_one_eligibility_mask():
+    eligible = np.ones((3, 6), dtype=bool)
+    eligible[0, 0] = False
+    eligible[1, 3] = False
+    warmup = sample_uniform_warmup(3, 4, seed=11, eligible_mask=eligible)
+    assert eligible.reshape(-1)[warmup["edge_indices"]].all()
+
+    edges, uniform = uniform_global_design(3, 4, eligible)
+    graph = eligible.astype(float)
+    graph /= graph.sum()
+    ma = graph.reshape(-1).copy()
+    sampled = sample_three_arms(
+        graph,
+        edges,
+        ma,
+        edges,
+        uniform,
+        candidates_per_prompt=4,
+        sizes_by_method=sizes(ours=7, direct=9),
+        seed=11,
+        eligible_mask=eligible,
+    )
+    invalid = ~eligible.reshape(-1)
+    for arm in sampled["arms"].values():
+        assert not invalid[arm["edge_indices"]].any()
+        assert not np.any(arm["probabilities"][invalid])
+    assert sampled["joint_receipt"]["eligible_pool_size"] == 16
+
+
+def test_main_sampling_rejects_any_arm_mass_on_ineligible_edge():
+    eligible = np.ones((2, 3), dtype=bool)
+    eligible[0, 0] = False
+    edges, uniform = uniform_global_design(2, 3, eligible)
+    graph = eligible.astype(float)
+    graph /= graph.sum()
+    ma = graph.reshape(-1).copy()
+    ma[0] = 1e-4
+    ma[1] -= 1e-4
+    with pytest.raises(ValueError, match="ineligible"):
+        sample_three_arms(
+            graph,
+            edges,
+            ma,
+            edges,
+            uniform,
+            candidates_per_prompt=3,
+            sizes_by_method=sizes(ours=3, direct=4),
+            seed=11,
+            eligible_mask=eligible,
+        )
 
 
 def test_per_method_sizes_are_required_in_frozen_order():

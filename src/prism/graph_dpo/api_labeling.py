@@ -11,7 +11,7 @@ import re
 import numpy as np
 
 
-PROTOCOL = "openai_pairwise_abba_binary_v1"
+PROTOCOL = "openai_pairwise_abba_occurrence_binary_v2"
 OUTCOMES = {"A", "B", "TIE"}
 
 
@@ -22,25 +22,20 @@ def _sha256_json(value):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _edges(value, name):
+def _edges(value, name, *, allow_duplicates=False):
     edges = np.asarray(value, dtype=np.int64)
     if edges.ndim != 2 or edges.shape[1:] != (3,):
         raise ValueError(f"{name} must have shape (n,3)")
     if len(edges) and (np.any(edges < 0) or np.any(edges[:, 1] >= edges[:, 2])):
         raise ValueError(f"{name} must contain canonical nonnegative edges with left < right")
-    if len({tuple(row) for row in edges.tolist()}) != len(edges):
+    if (not allow_duplicates
+            and len({tuple(row) for row in edges.tolist()}) != len(edges)):
         raise ValueError(f"{name} contains duplicate edges")
     return edges
 
 
 def build_acquisition_label_plan(pilot_edges, acquisition_by_method):
-    """Separate the graph warmup and deduplicate the three main datasets.
-
-    ``pilot_edges`` belong only to the adaptive graph arm.  Returning one of
-    them to the pool and selecting it again in graph ``n2`` creates a distinct
-    main observation.  In contrast, one main edge shared by graph ``n2`` and
-    either direct ``N`` control is judged once and referenced by every arm.
-    """
+    """Plan independent label occurrences for pilot and every main draw."""
     pilot = _edges(pilot_edges, "pilot_edges")
     if not isinstance(acquisition_by_method, dict) or not acquisition_by_method:
         raise ValueError("acquisition_by_method must be a nonempty method mapping")
@@ -48,26 +43,28 @@ def build_acquisition_label_plan(pilot_edges, acquisition_by_method):
     for method, manifest in acquisition_by_method.items():
         if not isinstance(method, str) or not method:
             raise ValueError("method names must be nonempty strings")
-        methods[method] = _edges(manifest, f"acquisition_by_method[{method}]")
-    union = np.unique(np.vstack(list(methods.values())), axis=0)
-    lookup = {tuple(row): index for index, row in enumerate(union.tolist())}
-
-    def indices(rows):
-        return np.asarray([lookup[tuple(row)] for row in rows.tolist()], dtype=np.int64)
-
-    references = {method: indices(edges) for method, edges in methods.items()}
+        methods[method] = _edges(
+            manifest,
+            f"acquisition_by_method[{method}]",
+            allow_duplicates=True,
+        )
+    offsets, cursor = {}, 0
+    for method, edges in methods.items():
+        offsets[method] = np.arange(cursor, cursor + len(edges), dtype=np.int64)
+        cursor += len(edges)
+    main = np.vstack(list(methods.values()))
     return {
         "protocol": PROTOCOL,
         "pilot_edges": pilot,
         "pilot_phase": "pilot",
-        "main_union_edges": union,
-        "main_union_size": len(union),
+        "main_occurrence_edges": main,
+        "main_observation_count": len(main),
         "main_phase": "main",
-        "main_references": references,
+        "main_references": offsets,
         "per_method_main_sizes": {method: len(edges) for method, edges in methods.items()},
-        "label_observation_keys": len(pilot) + len(union),
-        "maximum_base_requests": 2 * (len(pilot) + len(union)),
-        "maximum_requests_with_adjudication": 3 * (len(pilot) + len(union)),
+        "label_observation_keys": len(pilot) + len(main),
+        "maximum_base_requests": 2 * (len(pilot) + len(main)),
+        "maximum_requests_with_adjudication": 3 * (len(pilot) + len(main)),
     }
 
 
@@ -82,25 +79,78 @@ def canonical_edge_id(pool_sha256, edge, *, phase, protocol=PROTOCOL):
     return hashlib.sha256(payload).hexdigest()
 
 
-def build_ab_ba_request_plan(pool_sha256, union_edges, *, phase, model, prompt_version):
-    """Build two method-blind requests per unique edge without prompt content."""
-    edges = _edges(union_edges, "union_edges")
+def canonical_observation_id(
+    pool_sha256,
+    edge,
+    *,
+    phase,
+    namespace_sha256,
+    occurrence_index,
+    protocol=PROTOCOL,
+):
+    """Return a method-blind identity for one independently labeled draw."""
+    edge_id = canonical_edge_id(pool_sha256, edge, phase=phase, protocol=protocol)
+    if (
+        not isinstance(namespace_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", namespace_sha256)
+    ):
+        raise ValueError("namespace_sha256 must be a lowercase SHA-256 digest")
+    if type(occurrence_index) is not int or occurrence_index < 0:
+        raise ValueError("occurrence_index must be a nonnegative integer")
+    return hashlib.sha256(
+        f"{protocol}\0observation\0{namespace_sha256}\0{edge_id}\0"
+        f"{occurrence_index}".encode()
+    ).hexdigest()
+
+
+def build_ab_ba_request_plan(
+    pool_sha256,
+    occurrence_edges,
+    *,
+    phase,
+    model,
+    prompt_version,
+    observation_ids=None,
+):
+    """Build two method-blind requests per independent occurrence."""
+    edges = _edges(occurrence_edges, "occurrence_edges", allow_duplicates=True)
     if not isinstance(model, str) or not model:
         raise ValueError("model must be a nonempty string")
     if not isinstance(prompt_version, str) or not prompt_version:
         raise ValueError("prompt_version must be a nonempty string")
+    if observation_ids is None:
+        raise ValueError("Explicit selection-bound observation_ids are required")
+    observations = list(observation_ids)
+    if (
+        len(observations) != len(edges)
+        or len(set(observations)) != len(observations)
+        or any(
+            not isinstance(value, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value)
+            for value in observations
+        )
+    ):
+        raise ValueError("observation_ids must be unique SHA-256 identities")
     requests = []
-    for prompt, left, right in edges.tolist():
-        edge_id = canonical_edge_id(pool_sha256, [prompt, left, right], phase=phase)
+    for (prompt, left, right), observation_id in zip(edges.tolist(), observations):
+        canonical_id = canonical_edge_id(
+            pool_sha256, [prompt, left, right], phase=phase
+        )
         for order, candidate_a, candidate_b in (
             ("AB", left, right), ("BA", right, left)
         ):
-            material = f"{edge_id}\0{order}\0{model}\0{prompt_version}".encode()
+            material = (
+                f"{observation_id}\0{order}\0{model}\0{prompt_version}"
+            ).encode()
             request_id = hashlib.sha256(material).hexdigest()
             requests.append({
                 "request_id": request_id,
                 "idempotency_key": request_id,
-                "edge_id": edge_id,
+                # ``edge_id`` remains the internal dispatch grouping key; in
+                # v2 it is the occurrence identity, never the canonical edge.
+                "edge_id": observation_id,
+                "observation_id": observation_id,
+                "canonical_edge_id": canonical_id,
                 "phase": phase,
                 "prompt_index": prompt,
                 "canonical_left": left,
@@ -156,7 +206,8 @@ def _base_request_pair(requests):
         raise ValueError("base requests must contain one AB and one BA request")
     ab, ba = by_order["AB"], by_order["BA"]
     common = (
-        "edge_id", "phase", "prompt_index", "canonical_left",
+        "edge_id", "observation_id", "canonical_edge_id",
+        "phase", "prompt_index", "canonical_left",
         "canonical_right", "model", "prompt_version",
     )
     if any(ab.get(key) != ba.get(key) for key in common):
@@ -207,6 +258,8 @@ def build_strict_adjudication_request(base_requests, ab_outcome, ba_outcome):
     candidate_a, candidate_b = (left, right) if order == "AB" else (right, left)
     prompt_contract = {
         "edge_id": ab_request["edge_id"],
+        "observation_id": ab_request["observation_id"],
+        "canonical_edge_id": ab_request["canonical_edge_id"],
         "phase": ab_request["phase"],
         "prompt_index": ab_request["prompt_index"],
         "canonical_left": left,
@@ -232,6 +285,8 @@ def build_strict_adjudication_request(base_requests, ab_outcome, ba_outcome):
         "request_type": "strict_binary_adjudication",
         "strict_binary": True,
         "edge_id": ab_request["edge_id"],
+        "observation_id": ab_request["observation_id"],
+        "canonical_edge_id": ab_request["canonical_edge_id"],
         "phase": ab_request["phase"],
         "prompt_index": ab_request["prompt_index"],
         "canonical_left": left,
@@ -274,6 +329,8 @@ def apply_strict_adjudication(aggregate, outcome, *, request):
         raise ValueError("Adjudication request order is not the frozen hash order")
     prompt_contract = {
         "edge_id": request.get("edge_id"),
+        "observation_id": request.get("observation_id"),
+        "canonical_edge_id": request.get("canonical_edge_id"),
         "phase": request.get("phase"),
         "prompt_index": request.get("prompt_index"),
         "canonical_left": request.get("canonical_left"),

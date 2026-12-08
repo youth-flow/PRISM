@@ -6,7 +6,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from prism.graph_dpo.api_dispatch import dispatch_label_packet, export_label_packet
+from prism.graph_dpo.api_dispatch import (
+    dispatch_label_packet,
+    export_label_packet,
+    initialize_plan_api_ledger,
+    seal_phase_settlement,
+)
+from prism.graph_dpo.api_labeling import canonical_observation_id
 from prism.graph_dpo.api_runner import API_KEY_ENV
 from prism.graph_dpo.cli import main as cli_main
 from prism.graph_dpo.config import load_config
@@ -20,6 +26,7 @@ import prism.graph_dpo.science_runtime as runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs" / "experiment.graph-dpo.yaml"
+CONTINUATION_CONFIG = ROOT / "configs" / "experiment.graph-dpo-continuation-v3.yaml"
 
 
 class FakeTokenizer:
@@ -64,9 +71,10 @@ class FakeLabelTransport:
         self.outcomes = iter(("A", "B"))
         self.calls = 0
 
-    def __call__(self, url, payload, key, timeout):
+    def __call__(self, url, payload, key, timeout, *, headers=None):
         assert url == "https://api.openai.com/v1/responses"
         assert key == "test-only-key"
+        assert headers and len(headers["Idempotency-Key"]) == 64
         preferred = next(self.outcomes)
         number = self.calls
         self.calls += 1
@@ -207,6 +215,12 @@ def test_rollout_merge_warmup_and_prompt_records_are_exact(tmp_path, config):
     assert all(len(row["candidate_responses"]) == 6 for row in records)
     # Every shard receipt remains part of the merge's immutable dependency set.
     runtime.verify_receipt(shards / "part-00031-of-00032.receipt.json")
+    with (warmup / "prompt_records.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write("{}\n")
+    with pytest.raises(ValueError, match="changed"):
+        runtime.verify_receipt(
+            warmup / "receipt.json", expected_stage="warmup_manifest",
+        )
 
 
 def test_pilot_forward_design_and_mixed_size_sampling(tmp_path, config, monkeypatch):
@@ -236,9 +250,10 @@ def test_pilot_forward_design_and_mixed_size_sampling(tmp_path, config, monkeypa
         )
 
     def fake_local(arguments):
-        utilities, _, _, _, _, _ = arguments
+        utilities, _, _, _, _, _, eligible = arguments
         edges = np.asarray([(i, j) for i in range(6) for j in range(i + 1, 6)])
-        weights = np.full(15, 1 / 15)
+        weights = eligible.astype(float)
+        weights /= weights.sum()
         return {
             "edges": edges, "conditional_edge_distribution": weights,
             "candidate_probabilities": np.full(6, 1 / 6),
@@ -250,11 +265,19 @@ def test_pilot_forward_design_and_mixed_size_sampling(tmp_path, config, monkeypa
         }
 
     def fake_ma(vectors, information, **kwargs):
+        eligible = kwargs["eligible_mask"].reshape(-1)
+        weights = eligible.astype(float)
+        weights /= weights.sum()
         return {
-            "weights": np.full(len(vectors), 1 / len(vectors)),
+            "weights": weights,
+            "log_weights": np.where(eligible, np.log(weights), -np.inf),
             "objective": 1.0, "initial_objective": 2.0,
             "iterations": 1, "relative_dual_gap": 0.0,
             "objective_history": [2.0, 1.0], "solver": "fake",
+            "certificate": "fresh_original_simplex_frank_wolfe_dual_gap",
+            "evaluations": 2,
+            "positive_log_support": int(eligible.sum()),
+            "float_positive_support": int(eligible.sum()),
             "design_ridge": kwargs["design_ridge"],
         }
 
@@ -271,11 +294,21 @@ def test_pilot_forward_design_and_mixed_size_sampling(tmp_path, config, monkeypa
         "han_goyal_ma_v2_global": 9216,
         "uniform_global": 9216,
     }
-    assert 9216 <= joint["main_union_size"] <= 15360
+    assert joint["main_observation_count"] == 8192 + 9216 + 9216
+    all_observation_ids = []
     for method, expected in joint["sizes_by_method"].items():
         manifest = json.loads((main / f"{method}.json").read_text(encoding="utf-8"))
         assert len(manifest["edge_indices"]) == expected
-        assert len(set(manifest["edge_indices"])) == expected
+        assert len(manifest["occurrences"]) == expected
+        assert len(set(manifest["observation_ids"])) == expected
+        all_observation_ids.extend(manifest["observation_ids"])
+    assert len(set(all_observation_ids)) == len(all_observation_ids)
+    catalog = json.loads(
+        (main / "main_observations.json").read_text(encoding="utf-8")
+    )
+    assert catalog["observation_count"] == len(all_observation_ids)
+    assert catalog["method_blind"] is True
+    assert all("method" not in row for row in catalog["observations"])
     runtime.verify_receipt(main / "receipt.json", expected_stage="sample_main_manifests")
 
 
@@ -304,16 +337,30 @@ def test_npz_publication_is_byte_deterministic_for_crash_replay(tmp_path):
         assert np.array_equal(loaded["a"], arrays["a"])
 
 
+def test_v2_top_level_science_execution_is_audit_only(tmp_path, config):
+    plan = build_plan(config, run_root=str((tmp_path / "legacy").resolve()))
+    with pytest.raises(RuntimeError, match="archived r2 source"):
+        runtime.execute_science_stage(
+            plan, "prompt_pool_prepare", config, {}, {},
+            authorization_token="invalid",
+            confirm_plan_sha256=plan["plan_sha256"],
+            completed_receipts={},
+        )
+
+
 def _prior_stage_receipts(plan, target, receipt_root):
     receipt_root.mkdir(parents=True)
     completed = {}
     for stage in plan["topological_order"]:
         if stage == target:
             break
-        output_sha = hashlib.sha256(stage.encode("utf-8")).hexdigest()
+        output_path = (receipt_root.parent / "audit" / f"{stage}.txt").resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(stage, encoding="utf-8")
+        output_sha = hashlib.sha256(output_path.read_bytes()).hexdigest()
         receipt = make_stage_receipt(
             plan, stage, completed, input_sha256={},
-            output_sha256={f"audit/{stage}": output_sha},
+            output_sha256={str(output_path): output_sha},
         )
         (receipt_root / f"{stage}.json").write_text(
             json.dumps(receipt), encoding="utf-8",
@@ -328,18 +375,56 @@ def _prior_stage_receipts(plan, target, receipt_root):
 )
 def test_cli_seals_manual_label_import_with_plan_receipt(
         tmp_path, config, stage, phase):
+    config = load_config(CONTINUATION_CONFIG)
     run_root = (tmp_path / "run").resolve()
     plan = build_plan(config, run_root=str(run_root))
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(plan), encoding="utf-8")
     receipts = run_root / "receipts"
     _prior_stage_receipts(plan, stage, receipts)
+    initialize_plan_api_ledger(plan)
+
+    if phase == "main":
+        pilot_root = run_root / "labels" / "pilot"
+        pilot_packet_path = pilot_root / "packet.json"
+        pilot_observation_id = canonical_observation_id(
+            "b" * 64, [0, 0, 1], phase="pilot",
+            namespace_sha256="8" * 64, occurrence_index=0,
+        )
+        pilot_packet = export_label_packet(
+            pilot_packet_path, pool_sha256="b" * 64, phase="pilot",
+            edges=[[0, 0, 1]], observation_ids=[pilot_observation_id],
+            prompt_records={
+                0: {
+                    "conversation": [{"role": "user", "content": "Please help."}],
+                    "candidate_responses": {0: "left answer", 1: "right answer"},
+                },
+            },
+        )
+        pilot_results = pilot_root / "results.jsonl"
+        dispatch_label_packet(
+            pilot_packet_path, run_root / "labels" / "api_budget.sqlite",
+            pilot_results, execute=True,
+            expected_packet_id=pilot_packet["packet_id"],
+            environ={API_KEY_ENV: "test-only-key"},
+            transport=FakeLabelTransport(),
+        )
+        seal_phase_settlement(
+            pilot_packet_path, pilot_results,
+            run_root / "labels" / "api_budget.sqlite",
+            pilot_root / "settlement.json", plan=plan,
+        )
 
     label_root = run_root / "labels" / phase
     packet_path = label_root / "packet.json"
+    observation_id = canonical_observation_id(
+        "b" * 64, [0, 0, 1], phase=phase,
+        namespace_sha256="9" * 64, occurrence_index=0,
+    )
     packet = export_label_packet(
         packet_path, pool_sha256="b" * 64, phase=phase,
         edges=[[0, 0, 1]],
+        observation_ids=[observation_id],
         prompt_records={
             0: {
                 "conversation": [{"role": "user", "content": "Please help."}],
@@ -348,9 +433,10 @@ def test_cli_seals_manual_label_import_with_plan_receipt(
         },
     )
     results = label_root / "results.jsonl"
+    shared_ledger = run_root / "labels" / "api_budget.sqlite"
     transport = FakeLabelTransport()
     dispatch_label_packet(
-        packet_path, label_root / "budget.sqlite", results,
+        packet_path, shared_ledger, results,
         execute=True, expected_packet_id=packet["packet_id"],
         environ={API_KEY_ENV: "test-only-key"}, transport=transport,
     )
@@ -369,7 +455,13 @@ def test_cli_seals_manual_label_import_with_plan_receipt(
         "--authorization", str(authorization_path),
         "--authorization-token", authorization["authorization_sha256"],
         "--confirm-plan-sha256", plan["plan_sha256"], "--execute",
+        "--ledger", str(shared_ledger),
     ]
+    mismatched = [*command[:-1], str(label_root / "reset-budget.sqlite")]
+    with pytest.raises(SystemExit) as error:
+        cli_main(mismatched)
+    assert error.value.code == 2
+    assert not (label_root / "settlement.json").exists()
     sealed = cli_main(command)
     assert sealed["stage_complete"] is True
     assert sealed["network_calls_started"] is False
@@ -381,6 +473,7 @@ def test_cli_seals_manual_label_import_with_plan_receipt(
     assert str(packet_path) in receipt["input_sha256"]
     assert str(results) in receipt["input_sha256"]
     assert str(label_root / "labels.json") in receipt["output_sha256"]
+    assert str(label_root / "settlement.json") in receipt["output_sha256"]
 
     # Exact replays are accepted; the immutable label artifact and receipt are
     # revalidated rather than overwritten.

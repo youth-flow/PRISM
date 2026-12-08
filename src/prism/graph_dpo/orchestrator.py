@@ -154,9 +154,9 @@ def _add(stages, stage, *, phase, dependencies, resource, outputs,
     stages.append(value)
 
 
-def build_plan(config, *, run_root="results/graph-dpo-v2",
-               shards=DEFAULT_SHARDS,
-               array_parallelism=DEFAULT_ARRAY_PARALLELISM):
+def _build_standard_plan(config, *, run_root="results/graph-dpo-v2",
+                         shards=DEFAULT_SHARDS,
+                         array_parallelism=DEFAULT_ARRAY_PARALLELISM):
     """Build the deterministic production DAG without touching the filesystem."""
     validate(config)
     if type(shards) is not int or shards != DEFAULT_SHARDS:
@@ -263,7 +263,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "dpo_ours_warmup", phase="training",
-        dependencies=("pilot_label_import",), resource=_torchrun(hours=8),
+        dependencies=("warmup_manifest", "pilot_label_import"),
+        resource=_torchrun(hours=8),
         outputs=[
             _tree(f"{root}/training/ours_warmup/checkpoint-32",
                   content="resumable LoRA, optimizer, scheduler, RNG and Trainer state"),
@@ -351,7 +352,7 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "main_label_export", phase="main_labels",
-        dependencies=("mixed_size_manifests",),
+        dependencies=("warmup_manifest", "mixed_size_manifests"),
         resource=_cpu(cpus=8, memory_gib=12, hours=2),
         outputs=[
             _file(f"{root}/labels/main/packet.json",
@@ -364,7 +365,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "main_label_import", phase="main_labels",
-        dependencies=("main_label_export",), resource=_manual_import(),
+        dependencies=("main_label_export", "pilot_label_import"),
+        resource=_manual_import(),
         outputs=[
             _file(f"{root}/labels/main/labels.json",
                   content="validated shared main labels, union coverage and adjudication audit"),
@@ -377,7 +379,9 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "dpo_ours_continuation", phase="training",
-        dependencies=("dpo_ours_warmup", "main_label_import"),
+        dependencies=(
+            "dpo_ours_warmup", "mixed_size_manifests", "main_label_import",
+        ),
         resource=_torchrun(hours=24),
         outputs=[
             _tree(f"{root}/training/pilot_graph/final_adapter",
@@ -394,7 +398,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "dpo_willma_direct", phase="training",
-        dependencies=("main_label_import",), resource=_torchrun(hours=24),
+        dependencies=("mixed_size_manifests", "main_label_import"),
+        resource=_torchrun(hours=24),
         outputs=[
             _tree(f"{root}/training/han_goyal_ma_v2_global/final_adapter",
                   content="final WillMa-direct LoRA adapter"),
@@ -410,7 +415,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     )
     _add(
         stages, "dpo_uniform_direct", phase="training",
-        dependencies=("main_label_import",), resource=_torchrun(hours=24),
+        dependencies=("mixed_size_manifests", "main_label_import"),
+        resource=_torchrun(hours=24),
         outputs=[
             _tree(f"{root}/training/uniform_global/final_adapter",
                   content="final uniform-direct LoRA adapter"),
@@ -552,6 +558,8 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
         "run_root": root,
         "execution": {
             "mode": "dry_run_default",
+            "protocol_mode": "legacy_v2_audit_only",
+            "stage_execution_supported": False,
             "base_config_mode": contract["execution"]["mode"],
             "activation_overlay_supported": True,
             "command_generation_supported": True,
@@ -594,6 +602,264 @@ def build_plan(config, *, run_root="results/graph-dpo-v2",
     plan["topological_order"] = topological_order(plan)
     plan["plan_sha256"] = hash_json(plan)
     return plan
+
+
+def _legacy_template(config):
+    """Return the v2-shaped template used only to build common stage specs."""
+    value = _config_contract(config)
+    value["schema_version"] = 2
+    value["protocol"] = "hh_fixed_pool_graph_dpo_v2"
+    value.pop("eligibility", None)
+    value.pop("continuation", None)
+    budget = value["budget"]
+    budget.pop("main_occurrences", None)
+    budget.pop("independent_label_observations", None)
+    budget.pop("main_same_random_numbers_across_methods", None)
+    budget.update(
+        main_sampling_replacement=False,
+        main_same_gumbel_keys_across_methods=True,
+        main_joint_sampling_protocol="graph_dpo_mixed_size_common_gumbel_v2",
+    )
+    value["uniform_design"] = {
+        "distribution": "global_uniform_all_edges",
+        "edge_probability": 1 / 15360,
+        "sample_size": 9216,
+        "sampling": "weighted_without_replacement_gumbel_v1",
+        "same_gumbel_keys_as_other_methods": True,
+    }
+    baseline = value["han_goyal_ma_v2"]
+    baseline.pop("solver_acceptance", None)
+    baseline.update(
+        solver="frank_wolfe", solver_initialization="uniform",
+        solver_step_rule="open_loop_with_monotone_backtracking",
+        solver_max_iter=1000,
+        sampling="weighted_without_replacement_gumbel_v1",
+    )
+    labels = value["labels"]
+    labels.pop("main_occurrence_deduplicate", None)
+    for key in (
+        "observation_protocol", "phase_settlement_evidence_required",
+        "shared_budget_ledger", "worst_case_billed_attempts", "worst_case_usd",
+    ):
+        labels.pop(key, None)
+    labels.update(
+        main_cross_arm_same_edge="shared_label",
+        main_union_deduplicate=True,
+        third_adjudication_order="method_blind_edge_id_hash",
+        max_attempts=3,
+    )
+    return value
+
+
+def _replace_dependencies(stages, mapping, removed):
+    """Rename DAG nodes and reject any unhandled dependency on removed work."""
+    for spec in stages:
+        spec["stage"] = mapping.get(spec["stage"], spec["stage"])
+        rewritten = []
+        for dependency in spec["dependencies"]:
+            if dependency in removed:
+                raise ValueError(
+                    f"Continuation dependency was not explicitly replaced: {dependency}"
+                )
+            rewritten.append(mapping.get(dependency, dependency))
+        spec["dependencies"] = rewritten
+
+
+def _build_continuation_plan(config, *, run_root, shards, array_parallelism):
+    """Build v3 from common stage resources without exposing rollout stages."""
+    contract = _config_contract(config)
+    template = _build_standard_plan(
+        _legacy_template(contract), run_root=run_root, shards=shards,
+        array_parallelism=array_parallelism,
+    )
+    root = Path(run_root).as_posix().rstrip("/")
+    removed = {"prompt_pool_prepare", "candidate_rollout_shards", "candidate_pool_merge"}
+    stages = [deepcopy(spec) for spec in template["stages"]
+              if spec["stage"] not in removed]
+    mapping = {
+        "preflight": "preflight_new",
+        "mixed_size_manifests": "main_occurrence_manifests",
+    }
+    explicit = {
+        "warmup_manifest": ["eligibility_prepare"],
+        "pilot_forward_shards": ["eligibility_prepare", "dpo_ours_warmup"],
+        "graph_design_solve": ["eligibility_prepare", "pilot_forward_merge"],
+        "willma_design_solve": ["eligibility_prepare"],
+        "mixed_size_manifests": [
+            "eligibility_prepare", "graph_design_solve", "willma_design_solve",
+        ],
+        "evaluation_prompt_prepare": ["candidate_pool_handoff_import"],
+    }
+    for spec in stages:
+        if spec["stage"] in explicit:
+            spec["dependencies"] = explicit[spec["stage"]]
+    _replace_dependencies(stages, mapping, removed)
+
+    preflight = next(spec for spec in stages if spec["stage"] == "preflight_new")
+    preflight["purpose"] = (
+        "Validate the new v3 plan and source release without reading or writing "
+        "the archived source run."
+    )
+    preflight["outputs"] = [_file(
+        f"{root}/contracts/preflight.json",
+        content="v3 config, continuation provenance, environment and capacity audit",
+    )]
+
+    handoff_stages = []
+    _add(
+        handoff_stages, "candidate_pool_handoff_import", phase="candidate_pool_handoff",
+        dependencies=("preflight_new",),
+        resource=_cpu(cpus=8, memory_gib=32, hours=2),
+        outputs=[
+            _file(f"{root}/candidate_pool/pool.jsonl",
+                  content="byte-exact copy of the verified archived pool rows"),
+            _file(f"{root}/candidate_pool/pool.npz",
+                  content="byte-exact copy of the verified archived pool arrays"),
+            _file(f"{root}/candidate_pool/manifest.json",
+                  content="byte-exact copy of the verified archived pool manifest"),
+            _file(f"{root}/candidate_pool/receipt.json",
+                  content="new-run handoff receipt; never the archived merge receipt"),
+            _file(f"{root}/candidate_pool/handoff.provenance.json",
+                  content="old plan/source/auth/DAG and physical-file verification bundle"),
+            _file(f"{root}/data/prompts/prompts.jsonl",
+                  content="byte-exact verified training prompts for evaluation disjointness"),
+            _file(f"{root}/data/prompts/manifest.json",
+                  content="byte-exact verified training prompt manifest"),
+        ],
+        purpose=(
+            "Verify the complete archived preflight-to-merge evidence chain, then "
+            "copy only the prompt and candidate-pool payloads into this new run."
+        ),
+        action="offline_handoff_import", executor_status="available",
+        available_components=(
+            "source_full_chain_verification", "physical_sha256_replay",
+            "read_only_old_root", "new_run_receipt",
+        ),
+    )
+    _add(
+        handoff_stages, "eligibility_prepare", phase="candidate_pool_handoff",
+        dependencies=("candidate_pool_handoff_import",),
+        resource=_cpu(cpus=4, memory_gib=8, hours=1),
+        outputs=[
+            _file(f"{root}/candidate_pool/eligible_edges.npz",
+                  content="1024x15 canonical uint8 eligibility mask"),
+            _file(f"{root}/candidate_pool/eligible_edges.report.json",
+                  content="15,331/15,360 exact-equality eligibility audit"),
+        ],
+        purpose="Derive and verify the one shared API-distinguishable edge mask.",
+        executor_status="available",
+        available_components=("exact_token_or_string_equality", "connected_mask_audit"),
+    )
+    insertion = next(index for index, spec in enumerate(stages)
+                     if spec["stage"] == "preflight_new") + 1
+    stages[insertion:insertion] = handoff_stages
+
+    for spec in stages:
+        name = spec["stage"]
+        if name == "willma_design_solve":
+            spec["outputs"][1]["content"] = (
+                "normalized nonnegative L-BFGS-B and fresh original-simplex FW certificate"
+            )
+            spec["executor"]["available_components"] = [
+                "pca_loglinear_proxy", "normalized_nonnegative_lbfgsb",
+                "fresh_original_simplex_fw_gap",
+            ]
+        elif name == "main_occurrence_manifests":
+            spec["purpose"] = (
+                "Freeze fixed-size common-uniform with-replacement occurrences for all arms."
+            )
+            spec["executor"]["available_components"] = [
+                "common_uniform_categorical", "independent_occurrence_ids",
+                "duplicates_preserved",
+            ]
+            spec["outputs"][0]["content"] = (
+                "common uniform draws plus per-arm occurrence sequence hashes"
+            )
+        elif name == "pilot_label_export":
+            spec["outputs"].append(_file(
+                f"{root}/labels/api_budget.contract.json",
+                content=(
+                    "immutable plan/ledger identity created before any label packet"
+                ),
+            ))
+        elif name == "main_label_export":
+            spec["purpose"] = (
+                "Export all 26,624 independent method-blind main occurrences; no deduplication."
+            )
+            spec["outputs"][0]["content"] = (
+                "immutable occurrence packet without method names or credentials"
+            )
+            spec["executor"]["available_components"] = [
+                "immutable_occurrence_packet_export", "no_cross_arm_deduplication", "no_network",
+            ]
+        elif name in {"pilot_label_import", "main_label_import"}:
+            spec["outputs"].append(_file(
+                f"{root}/labels/{'pilot' if name.startswith('pilot') else 'main'}/settlement.json",
+                content="immutable packet/result/USD-ledger phase settlement evidence",
+            ))
+            spec["external_gate"] = (
+                "rotated key, complete response bundle, and exact ledger settlement"
+            )
+        spec["contract_sha256"] = hash_json(
+            {key: value for key, value in spec.items() if key != "contract_sha256"}
+        )
+
+    plan = deepcopy(template)
+    plan.update(
+        experiment_protocol=contract["protocol"],
+        config_sha256=hash_json(contract),
+        execution={
+            **template["execution"],
+            "protocol_mode": "continuation_v3_active",
+            "stage_execution_supported": True,
+        },
+        stages=stages,
+        dimensions={
+            **template["dimensions"],
+            "eligible_edges": contract["eligibility"]["eligible_edges"],
+            "ineligible_edges": contract["eligibility"]["ineligible_edges"],
+            "main_occurrences": contract["budget"]["main_occurrences"],
+            "independent_label_observations": contract["budget"]["independent_label_observations"],
+        },
+        continuation={
+            "source_plan_sha256": contract["continuation"]["source_plan_sha256"],
+            "source_pool_sha256": contract["continuation"]["source_pool_sha256"],
+            "source_candidate_pool_dag_receipt_sha256": contract["continuation"][
+                "source_candidate_pool_dag_receipt_sha256"
+            ],
+            "import_cutoff_stage": "candidate_pool_merge",
+            "rollout_stages_present": False,
+        },
+    )
+    plan["runtime_coverage"] = {
+        "implemented": [spec["stage"] for spec in stages
+                        if spec["executor"]["status"] == "available"],
+        "missing_adapters": [spec["stage"] for spec in stages
+                             if spec["executor"]["status"] != "available"],
+    }
+    plan["topological_order"] = topological_order(plan)
+    plan["plan_sha256"] = hash_json(
+        {key: value for key, value in plan.items() if key != "plan_sha256"}
+    )
+    return plan
+
+
+def build_plan(config, *, run_root="results/graph-dpo-v2",
+               shards=DEFAULT_SHARDS,
+               array_parallelism=DEFAULT_ARRAY_PARALLELISM):
+    """Build either the original v2 DAG or the no-rerollout v3 continuation."""
+    validate(config)
+    if config.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3":
+        if str(run_root) == "results/graph-dpo-v2":
+            run_root = "results/graph-dpo-continuation-v3"
+        return _build_continuation_plan(
+            config, run_root=run_root, shards=shards,
+            array_parallelism=array_parallelism,
+        )
+    return _build_standard_plan(
+        config, run_root=run_root, shards=shards,
+        array_parallelism=array_parallelism,
+    )
 
 
 def _stage_table(plan):

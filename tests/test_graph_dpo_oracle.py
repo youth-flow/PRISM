@@ -90,3 +90,19 @@ def test_global_design_is_local_shapes_plus_square_root_layer_without_pilot_offs
     expected = np.sqrt(result["local_objectives"])
     expected /= expected.sum()
     np.testing.assert_allclose(result["prompt_distribution"], expected)
+
+
+def test_graph_design_uses_only_eligible_fisher_edges_but_keeps_full_target():
+    eligible = np.array([True, False, True, True, True, True])
+    result = solve_prompt_graph(
+        np.array([-0.4, -0.1, 0.2, 0.7]),
+        beta=0.3,
+        prompt_count=5,
+        max_iter=1500,
+        relative_gap=2e-5,
+        eligible_edges=eligible,
+    )
+    assert result["conditional_edge_distribution"][1] == 0
+    assert result["policy_edge_weights"][1] > 0
+    assert result["converged"]
+    assert result["algebraic_connectivity"] > 0

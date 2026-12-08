@@ -157,11 +157,25 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_json(url, payload, api_key, timeout):
+def request_json(url, payload, api_key, timeout, *, headers=None):
     """One synchronous JSON request; do not expose request or error bodies."""
+    if headers is None:
+        headers = {}
+    if (
+        not isinstance(headers, dict)
+        or set(headers) - {"Idempotency-Key"}
+        or any(
+            not isinstance(value, str)
+            or not value
+            or len(value) > 255
+            or any(ord(character) < 33 or ord(character) > 126 for character in value)
+            for value in headers.values()
+        )
+    ):
+        raise ValueError("Invalid optional request headers")
     deadline=time.monotonic()+timeout
     request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}", **headers},
                       method="POST")
     with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
         try:

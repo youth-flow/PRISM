@@ -58,6 +58,26 @@ def test_global_design_is_simplex_deterministic_and_monotone():
     assert np.all(result["weights"] >= 0)
     assert np.all(np.diff(result["objective_history"]) <= 1e-10)
     assert result["objective"] <= result["initial_objective"]
+    assert result["float_positive_support"] <= len(vectors)
+    assert result["certificate"] == "fresh_original_simplex_frank_wolfe_dual_gap"
+    assert result["relative_dual_gap"] <= 1e-8
+
+
+def test_global_design_excludes_ineligible_edges_and_certifies_original_simplex():
+    vectors = np.array([[1., 0.], [0., 1.], [1., 1.], [1., -1.]])
+    information = np.array([[2., .2], [.2, 1.]])
+    eligible = np.array([True, False, True, True])
+    result = solve_global_design(
+        vectors,
+        information,
+        design_ridge=.01,
+        max_iter=80,
+        relative_gap=1e-8,
+        eligible_mask=eligible,
+    )
+    assert result["weights"][1] == 0
+    assert result["float_positive_support"] <= 3
+    assert result["relative_dual_gap"] <= 1e-8
 
 
 @pytest.mark.parametrize("bad", [0, -1, np.nan])

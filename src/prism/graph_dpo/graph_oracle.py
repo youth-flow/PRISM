@@ -12,6 +12,8 @@ import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.special import expit, logsumexp
 
+from prism.graph_dpo.eligibility import validate_eligible_mask
+
 
 def implicit_dpo_utilities(pilot_sequence_logps, reference_sequence_logps, *, beta):
     """Construct the only utility convention accepted by the graph oracle.
@@ -99,7 +101,8 @@ def _coverage(incidence, conductance):
 
 
 def solve_prompt_graph(utilities, *, beta, prompt_count, max_iter=5000,
-                       relative_gap=1e-6, coverage_tolerance=1e-12):
+                       relative_gap=1e-6, coverage_tolerance=1e-12,
+                       eligible_edges=None):
     """Solve one prompt's convex graph problem on the edge simplex.
 
     Conditional gradient starts from the fully connected uniform design.  At
@@ -115,12 +118,22 @@ def solve_prompt_graph(utilities, *, beta, prompt_count, max_iter=5000,
     primitives = _graph_primitives(utilities, beta, prompt_count)
     pairs, incidence, reduced, probabilities, policy_weights, curvature, target = primitives
     edge_count = len(pairs)
-    q = np.full(edge_count, 1 / edge_count, dtype=np.float64)
+    if eligible_edges is None:
+        eligible = np.ones(edge_count, dtype=bool)
+    else:
+        eligible = validate_eligible_mask(
+            np.asarray(eligible_edges)[None, :],
+            1,
+            len(utilities),
+            require_connected=True,
+        )[0]
+    q = eligible.astype(np.float64)
+    q /= q.sum()
     history = []
 
     for iteration in range(max_iter):
         value, gradient, information = _objective_gradient(q, reduced, curvature, target)
-        vertex = int(np.argmin(gradient))
+        vertex = int(np.argmin(np.where(eligible, gradient, np.inf)))
         gap = max(0.0, float(q @ gradient - gradient[vertex]))
         history.append({"iteration": iteration, "objective": value, "fw_gap": gap})
         if gap <= relative_gap * max(value, 1e-15):
@@ -147,12 +160,13 @@ def solve_prompt_graph(utilities, *, beta, prompt_count, max_iter=5000,
         q[vertex] += step
 
     value, gradient, _ = _objective_gradient(q, reduced, curvature, target)
-    gap = max(0.0, float(q @ gradient - np.min(gradient)))
+    gap = max(0.0, float(q @ gradient - np.min(gradient[eligible])))
     algebraic_connectivity, _ = _coverage(incidence, q * curvature)
     if not algebraic_connectivity > coverage_tolerance:
         raise RuntimeError("Local preference-information graph lost coverage")
     return {
         "edges": pairs,
+        "eligible_edges": eligible,
         "conditional_edge_distribution": q,
         "candidate_probabilities": probabilities,
         "policy_edge_weights": policy_weights,
@@ -182,7 +196,8 @@ def allocate_prompt_mass(local_objectives):
 
 
 def solve_fixed_pool_graph_design(utilities, *, beta, max_iter=5000,
-                                  relative_gap=1e-6, coverage_tolerance=1e-12):
+                                  relative_gap=1e-6, coverage_tolerance=1e-12,
+                                  eligible_mask=None):
     """Solve M local graphs and apply the one analytic allocation layer."""
     utilities = np.asarray(utilities, dtype=np.float64)
     if utilities.ndim != 2 or utilities.shape[0] < 1 or utilities.shape[1] < 2:
@@ -190,12 +205,23 @@ def solve_fixed_pool_graph_design(utilities, *, beta, max_iter=5000,
     if not np.isfinite(utilities).all():
         raise ValueError("utilities must be finite")
     prompt_count = len(utilities)
+    edge_count = utilities.shape[1] * (utilities.shape[1] - 1) // 2
+    if eligible_mask is None:
+        eligible = np.ones((prompt_count, edge_count), dtype=bool)
+    else:
+        eligible = validate_eligible_mask(
+            eligible_mask,
+            prompt_count,
+            utilities.shape[1],
+            require_connected=True,
+        )
     local = [
         solve_prompt_graph(
             row, beta=beta, prompt_count=prompt_count, max_iter=max_iter,
             relative_gap=relative_gap, coverage_tolerance=coverage_tolerance,
+            eligible_edges=eligible[prompt_index],
         )
-        for row in utilities
+        for prompt_index, row in enumerate(utilities)
     ]
     alpha, objective = allocate_prompt_mass([result["objective"] for result in local])
     global_edge_distribution = np.vstack([

@@ -2,7 +2,6 @@ import numpy as np
 import pytest
 
 from prism.graph_dpo.uniform import sample_uniform_global, uniform_global_design
-from prism.weighted_sampling import weighted_without_replacement
 
 
 def test_frozen_pool_has_15360_globally_uniform_edges():
@@ -16,12 +15,23 @@ def test_frozen_pool_has_15360_globally_uniform_edges():
     assert probabilities.sum() == pytest.approx(1)
 
 
-def test_uniform_control_uses_exact_shared_gumbel_ranking():
+def test_uniform_control_uses_exact_iid_inverse_cdf_draws():
     sample = sample_uniform_global(8, 6, size=32, seed=11)
-    direct = weighted_without_replacement(sample["probabilities"], 32, 11)
-    assert sample["edge_indices"].tolist() == direct["ordered_indices"]
-    assert len(set(sample["edge_indices"].tolist())) == 32
-    assert sample["sampling_receipt"]["protocol"] == "weighted_without_replacement_gumbel_v1"
+    draws = np.random.default_rng(11).random(32)
+    expected = np.searchsorted(
+        np.arange(1, 121, dtype=float) / 120, draws, side="right",
+    )
+    np.testing.assert_array_equal(sample["edge_indices"], expected)
+    assert sample["sampling_receipt"]["protocol"] == "weighted_with_replacement_inverse_cdf_v1"
+    assert sample["sampling_receipt"]["with_replacement"] is True
+
+
+def test_uniform_control_assigns_zero_to_ineligible_edges():
+    eligible = np.array([[False, True, True], [True, False, True]])
+    edges, probabilities = uniform_global_design(2, 3, eligible)
+    assert edges.shape == (6, 3)
+    np.testing.assert_array_equal(probabilities == 0, ~eligible.reshape(-1))
+    np.testing.assert_allclose(probabilities[probabilities > 0], 0.25)
 
 
 @pytest.mark.parametrize("prompt_count,candidates", [(0, 6), (1, 1), (True, 6)])

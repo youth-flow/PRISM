@@ -29,6 +29,12 @@ from prism.io import digest
 from prism.v3.data import parse_pair, tokenizer_fingerprint
 
 from .config import validate
+from .api_labeling import canonical_edge_id, canonical_observation_id
+from .eligibility import (
+    derive_eligible_edges,
+    eligibility_sha256,
+    validate_eligible_mask,
+)
 from .graph_oracle import (
     allocate_prompt_mass,
     implicit_dpo_utilities,
@@ -579,10 +585,30 @@ def merge_rollout_shards(config, prompts_path, prompts_manifest_path, shard_dir,
 def _load_pool(config, pool_dir):
     contract = _contract(config)
     root = Path(pool_dir)
-    verify_receipt(root / "receipt.json", expected_stage="merge_candidate_pool")
+    is_continuation = (
+        contract.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3"
+    )
+    if is_continuation:
+        from .continuation import verify_handoff_pool
+
+        verify_handoff_pool(root, contract)
+    else:
+        verify_receipt(root / "receipt.json", expected_stage="merge_candidate_pool")
     manifest = _read_json(root / "manifest.json")
-    if (manifest.get("protocol") != POOL_PROTOCOL
-            or manifest.get("config_sha256") != _hash_json(contract)):
+    continuation = contract.get("continuation")
+    direct_config_match = manifest.get("config_sha256") == _hash_json(contract)
+    handoff_config_match = (
+        isinstance(continuation, dict)
+        and manifest.get("config_sha256")
+        == continuation.get("source_config_sha256")
+        and manifest.get("pool_sha256") == continuation.get("source_pool_sha256")
+    )
+    if (
+        manifest.get("protocol") != POOL_PROTOCOL
+        or not (
+            handoff_config_match if is_continuation else direct_config_match
+        )
+    ):
         raise ValueError("Candidate pool belongs to another config")
     rows = _read_rows(root / "pool.jsonl")
     with np.load(root / "pool.npz", allow_pickle=False) as arrays:
@@ -595,29 +621,162 @@ def _load_pool(config, pool_dir):
     return manifest, rows, features, logps
 
 
+def _pool_eligibility(config, records, *, pool_dir=None):
+    """Load the v3 shared mask, or derive it for the legacy v2 workflow."""
+    if config.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3":
+        if pool_dir is None:
+            raise ValueError("Continuation eligibility requires its pool artifact")
+        root = Path(pool_dir)
+        verify_receipt(
+            root / "eligibility.receipt.json", expected_stage="eligibility_prepare",
+        )
+        report = _read_json(root / "eligible_edges.report.json")
+        with np.load(root / "eligible_edges.npz", allow_pickle=False) as arrays:
+            eligible = arrays["eligible_edges"].copy()
+        prompt_count = config["data"]["prompt_count"]
+        candidates = config["candidate_pool"]["candidates_per_prompt"]
+        eligible = validate_eligible_mask(
+            eligible, prompt_count, candidates, require_connected=True,
+        )
+        expected = config["eligibility"]
+        if (
+            report.get("protocol") != expected["protocol"]
+            or report.get("pool_sha256")
+            != config["continuation"]["source_pool_sha256"]
+            or report.get("mask_sha256") != expected["mask_sha256"]
+            or report.get("eligible_edges") != expected["eligible_edges"]
+            or eligibility_sha256(eligible, prompt_count, candidates)
+            != expected["mask_sha256"]
+        ):
+            raise ValueError("Continuation eligibility artifact changed")
+        return eligible, report
+    return derive_eligible_edges(
+        records,
+        config["data"]["prompt_count"],
+        config["candidate_pool"]["candidates_per_prompt"],
+    )
+
+
+def _eligibility_receipt_inputs(config, pool_dir):
+    if config.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3":
+        return [Path(pool_dir) / "eligibility.receipt.json"]
+    return []
+
+
+def prepare_eligibility_artifacts(config, pool_dir):
+    """Derive and freeze the one v3 eligibility mask consumed by all arms."""
+    contract = _contract(config)
+    if contract.get("protocol") != "hh_fixed_pool_graph_dpo_continuation_v3":
+        raise ValueError("eligibility_prepare is a continuation-v3 stage")
+    pool, records, _, _ = _load_pool(contract, pool_dir)
+    root = Path(pool_dir)
+    arrays_path = root / "eligible_edges.npz"
+    report_path = root / "eligible_edges.report.json"
+    receipt_path = root / "eligibility.receipt.json"
+    if receipt_path.is_file():
+        eligible, report = _pool_eligibility(
+            contract, records, pool_dir=root,
+        )
+        del eligible
+        return report
+    eligible, report = derive_eligible_edges(
+        records,
+        contract["data"]["prompt_count"],
+        contract["candidate_pool"]["candidates_per_prompt"],
+    )
+    expected = contract["eligibility"]
+    if (
+        report["protocol"] != expected["protocol"]
+        or report["mask_sha256"] != expected["mask_sha256"]
+        or report["eligible_edges"] != expected["eligible_edges"]
+        or report["ineligible_edges"] != expected["ineligible_edges"]
+    ):
+        raise ValueError("Derived eligibility differs from the frozen v3 contract")
+    _publish_npz(arrays_path, eligible_edges=eligible.astype(np.uint8))
+    frozen = {
+        **report,
+        "pool_sha256": pool["pool_sha256"],
+        "npz_sha256": digest(arrays_path),
+    }
+    frozen["artifact_sha256"] = _hash_json(frozen)
+    _publish_json(report_path, frozen)
+    _receipt(
+        receipt_path, stage="eligibility_prepare",
+        inputs=[root / "receipt.json", root / "pool.jsonl"],
+        outputs=[arrays_path, report_path],
+        metadata={
+            "pool_sha256": pool["pool_sha256"],
+            "eligibility_mask_sha256": report["mask_sha256"],
+        },
+    )
+    return frozen
+
+
 def make_warmup_artifacts(config, pool_dir, output_dir):
     contract = _contract(config)
     pool, records, _, _ = _load_pool(contract, pool_dir)
+    eligible, eligibility = _pool_eligibility(
+        contract, records, pool_dir=pool_dir,
+    )
     output = Path(output_dir)
     manifest_path, prompts_path = output / "warmup_manifest.json", output / "prompt_records.jsonl"
+    eligibility_path = output / "eligible_edges.npz"
+    eligibility_report_path = output / "eligible_edges.report.json"
     receipt_path = output / "receipt.json"
     if receipt_path.is_file():
         verify_receipt(receipt_path, expected_stage="warmup_manifest")
-        return _read_json(manifest_path)
+        existing = _read_json(manifest_path)
+        if existing.get("eligibility_mask_sha256") != eligibility["mask_sha256"]:
+            raise ValueError(
+                "Existing warmup predates the eligible-edge contract; use a new "
+                "continuation run root instead of replacing it"
+            )
+        return existing
     selected = sample_uniform_warmup(
         contract["data"]["prompt_count"],
         contract["candidate_pool"]["candidates_per_prompt"],
         seed=contract["methods"]["main_sampling_seed"],
+        eligible_mask=eligible,
     )
     body = {
         "protocol": selected["sampling_receipt"]["protocol"],
         "pool_sha256": pool["pool_sha256"],
+        "eligibility_protocol": eligibility["protocol"],
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
         "edge_indices": selected["edge_indices"].tolist(),
         "edges": selected["edges"].tolist(),
         "sampling_receipt": selected["sampling_receipt"],
     }
+    observation_namespace = _hash_json({
+        "protocol": "graph_dpo_pilot_observation_namespace_v1",
+        "pool_sha256": pool["pool_sha256"],
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
+        "edge_indices": body["edge_indices"],
+    })
+    body["observation_namespace_sha256"] = observation_namespace
+    body["observation_ids"] = [
+        canonical_observation_id(
+            pool["pool_sha256"],
+            edge,
+            phase="pilot",
+            namespace_sha256=observation_namespace,
+            occurrence_index=index,
+        )
+        for index, edge in enumerate(body["edges"])
+    ]
     body["manifest_sha256"] = _hash_json(body)
     _publish_json(manifest_path, body)
+    legacy_eligibility_outputs = []
+    if contract.get("protocol") != "hh_fixed_pool_graph_dpo_continuation_v3":
+        _publish_npz(eligibility_path, eligible_edges=eligible.astype(np.uint8))
+        eligibility = {
+            **eligibility,
+            "pool_sha256": pool["pool_sha256"],
+            "npz_sha256": digest(eligibility_path),
+        }
+        eligibility["artifact_sha256"] = _hash_json(eligibility)
+        _publish_json(eligibility_report_path, eligibility)
+        legacy_eligibility_outputs = [eligibility_path, eligibility_report_path]
     grouped = []
     count = contract["candidate_pool"]["candidates_per_prompt"]
     for prompt_index in range(contract["data"]["prompt_count"]):
@@ -635,9 +794,19 @@ def make_warmup_artifacts(config, pool_dir, output_dir):
     _publish_jsonl(prompts_path, grouped)
     _receipt(
         receipt_path, stage="warmup_manifest",
-        inputs=[Path(pool_dir) / "receipt.json", Path(pool_dir) / "pool.jsonl"],
-        outputs=[manifest_path, prompts_path],
-        metadata={"manifest_sha256": body["manifest_sha256"]},
+        inputs=[
+            Path(pool_dir) / "receipt.json", Path(pool_dir) / "pool.jsonl",
+            *_eligibility_receipt_inputs(contract, pool_dir),
+        ],
+        outputs=[
+            manifest_path,
+            prompts_path,
+            *legacy_eligibility_outputs,
+        ],
+        metadata={
+            "manifest_sha256": body["manifest_sha256"],
+            "eligibility_mask_sha256": eligibility["mask_sha256"],
+        },
     )
     return body
 
@@ -790,10 +959,11 @@ def merge_pilot_forward_shards(config, pool_dir, shard_dir, output_dir, *,
 
 
 def _solve_prompt_job(args):
-    utilities, beta, prompt_count, max_iter, relative_gap, coverage = args
+    utilities, beta, prompt_count, max_iter, relative_gap, coverage, eligible = args
     return solve_prompt_graph(
         utilities, beta=beta, prompt_count=prompt_count, max_iter=max_iter,
         relative_gap=relative_gap, coverage_tolerance=coverage,
+        eligible_edges=eligible,
     )
 
 
@@ -802,7 +972,10 @@ def solve_graph_design(config, pool_dir, pilot_forward_dir, output_dir, *, worke
     contract = _contract(config)
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
-    pool, _, _, reference_logps = _load_pool(contract, pool_dir)
+    pool, records, _, reference_logps = _load_pool(contract, pool_dir)
+    eligible, eligibility = _pool_eligibility(
+        contract, records, pool_dir=pool_dir,
+    )
     forward_root = Path(pilot_forward_dir)
     verify_receipt(forward_root / "receipt.json", expected_stage="merge_pilot_forward")
     forward_report = _read_json(forward_root / "manifest.json")
@@ -818,12 +991,18 @@ def solve_graph_design(config, pool_dir, pilot_forward_dir, output_dir, *, worke
     report_path, receipt_path = output / "pilot_graph.report.json", output / "pilot_graph.receipt.json"
     if receipt_path.is_file():
         verify_receipt(receipt_path, expected_stage="solve_graph_design")
-        return _read_json(report_path)
+        existing = _read_json(report_path)
+        if existing.get("eligibility_mask_sha256") != eligibility["mask_sha256"]:
+            raise ValueError(
+                "Existing graph design predates the eligible-edge contract; "
+                "use a new continuation run root"
+            )
+        return existing
     graph = contract["graph_design"]
     arguments = [(
         row, graph["dpo_beta"], len(utilities), graph["max_iter"],
-        graph["relative_gap"], graph["coverage_tolerance"],
-    ) for row in utilities]
+        graph["relative_gap"], graph["coverage_tolerance"], eligible[index],
+    ) for index, row in enumerate(utilities)]
     if workers == 1:
         local = [_solve_prompt_job(value) for value in arguments]
     else:
@@ -848,6 +1027,8 @@ def solve_graph_design(config, pool_dir, pilot_forward_dir, output_dir, *, worke
     report = {
         "protocol": DESIGN_PROTOCOL, "method": "pilot_graph",
         "pool_sha256": pool["pool_sha256"],
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
+        "eligible_edges": eligibility["eligible_edges"],
         "pilot_forward_sha256": forward_report["forward_sha256"],
         "objective": graph_objective, "prompts": len(local),
         "all_converged": True,
@@ -864,7 +1045,10 @@ def solve_graph_design(config, pool_dir, pilot_forward_dir, output_dir, *, worke
     _publish_json(report_path, report)
     _receipt(
         receipt_path, stage="solve_graph_design",
-        inputs=[Path(pool_dir) / "receipt.json", forward_root / "receipt.json"],
+        inputs=[
+            Path(pool_dir) / "receipt.json", forward_root / "receipt.json",
+            *_eligibility_receipt_inputs(contract, pool_dir),
+        ],
         outputs=[graph_path, report_path],
         metadata={"design_sha256": report["design_sha256"]},
     )
@@ -874,14 +1058,23 @@ def solve_graph_design(config, pool_dir, pilot_forward_dir, output_dir, *, worke
 def solve_willma_design(config, pool_dir, output_dir):
     """Solve the direct start-policy WillMa baseline without any pilot input."""
     contract = _contract(config)
-    pool, _, features, reference_logps = _load_pool(contract, pool_dir)
+    pool, records, features, reference_logps = _load_pool(contract, pool_dir)
+    eligible, eligibility = _pool_eligibility(
+        contract, records, pool_dir=pool_dir,
+    )
     output = Path(output_dir)
     ma_path = output / "han_goyal_ma_v2_global.npz"
     report_path = output / "han_goyal_ma_v2_global.report.json"
     receipt_path = output / "han_goyal_ma_v2_global.receipt.json"
     if receipt_path.is_file():
         verify_receipt(receipt_path, expected_stage="solve_willma_design")
-        return _read_json(report_path)
+        existing = _read_json(report_path)
+        if existing.get("eligibility_mask_sha256") != eligibility["mask_sha256"]:
+            raise ValueError(
+                "Existing WillMa design predates the eligible-edge contract; "
+                "use a new continuation run root"
+            )
+        return existing
     baseline = contract["han_goyal_ma_v2"]
     projected, preprocessing = standardize_pca(
         features, components=baseline["pca_dimension"],
@@ -894,9 +1087,12 @@ def solve_willma_design(config, pool_dir, output_dir):
         vectors, proxy["information"], design_ridge=baseline["design_ridge"],
         max_iter=baseline["solver_max_iter"],
         relative_gap=baseline["solver_relative_gap"],
+        eligible_mask=eligible,
     )
     if ma["relative_dual_gap"] > baseline["solver_relative_gap"]:
-        raise RuntimeError("WillMa Frank-Wolfe design did not meet its frozen relative gap")
+        raise RuntimeError(
+            "WillMa design did not meet its fresh original-simplex FW-gap certificate"
+        )
     _publish_npz(
         ma_path, edges=ma_edges, weights=ma["weights"],
         projected_features=projected.astype(np.float32), theta=proxy["theta"],
@@ -906,8 +1102,13 @@ def solve_willma_design(config, pool_dir, output_dir):
     report = {
         "protocol": DESIGN_PROTOCOL, "method": "han_goyal_ma_v2_global",
         "pool_sha256": pool["pool_sha256"],
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
+        "eligible_edges": eligibility["eligible_edges"],
         "objective": ma["objective"], "initial_objective": ma["initial_objective"],
         "iterations": ma["iterations"], "relative_dual_gap": ma["relative_dual_gap"],
+        "solver": ma["solver"], "certificate": ma["certificate"],
+        "evaluations": ma["evaluations"],
+        "float_positive_support": ma["float_positive_support"],
         "preprocessing": preprocessing,
         "implementation_status": baseline["reproducibility_status"],
         "npz_sha256": digest(ma_path),
@@ -916,7 +1117,10 @@ def solve_willma_design(config, pool_dir, output_dir):
     _publish_json(report_path, report)
     _receipt(
         receipt_path, stage="solve_willma_design",
-        inputs=[Path(pool_dir) / "receipt.json"], outputs=[ma_path, report_path],
+        inputs=[
+            Path(pool_dir) / "receipt.json",
+            *_eligibility_receipt_inputs(contract, pool_dir),
+        ], outputs=[ma_path, report_path],
         metadata={"design_sha256": report["design_sha256"]},
     )
     return report
@@ -933,7 +1137,15 @@ def solve_designs(config, pool_dir, pilot_forward_dir, output_dir, *, workers=1)
 
 def sample_main_manifests(config, pool_dir, design_dir, output_dir):
     contract = _contract(config)
-    pool, _, _, _ = _load_pool(contract, pool_dir)
+    receipt_stage = (
+        "sample_main_occurrence_manifests"
+        if contract.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3"
+        else "sample_main_manifests"
+    )
+    pool, records, _, _ = _load_pool(contract, pool_dir)
+    eligible, eligibility = _pool_eligibility(
+        contract, records, pool_dir=pool_dir,
+    )
     design_root = Path(design_dir)
     verify_receipt(
         design_root / "pilot_graph.receipt.json", expected_stage="solve_graph_design",
@@ -947,13 +1159,21 @@ def sample_main_manifests(config, pool_dir, design_dir, output_dir):
     if (graph_report.get("pool_sha256") != pool["pool_sha256"]
             or ma_report.get("pool_sha256") != pool["pool_sha256"]):
         raise ValueError("Design artifacts belong to another candidate pool")
+    if (
+        graph_report.get("eligibility_mask_sha256") != eligibility["mask_sha256"]
+        or ma_report.get("eligibility_mask_sha256") != eligibility["mask_sha256"]
+    ):
+        raise ValueError("Design artifacts use another eligible-edge contract")
     with np.load(design_root / "pilot_graph.npz", allow_pickle=False) as arrays:
         graph_weights = arrays["global_edge_distribution"].copy()
     with np.load(design_root / "han_goyal_ma_v2_global.npz", allow_pickle=False) as arrays:
-        ma_edges, ma_weights = arrays["edges"].copy(), arrays["weights"].copy()
+        ma_edges = arrays["edges"].copy()
+        ma_weights = arrays["weights"].copy()
     prompt_count = contract["data"]["prompt_count"]
     candidate_count = contract["candidate_pool"]["candidates_per_prompt"]
-    uniform_edges, uniform_weights = uniform_global_design(prompt_count, candidate_count)
+    uniform_edges, uniform_weights = uniform_global_design(
+        prompt_count, candidate_count, eligible
+    )
     sizes = {
         "pilot_graph": contract["budget"]["acquisition_preferences"],
         "han_goyal_ma_v2_global": contract["budget"]["direct_preferences"],
@@ -963,63 +1183,123 @@ def sample_main_manifests(config, pool_dir, design_dir, output_dir):
         graph_weights, ma_edges, ma_weights, uniform_edges, uniform_weights,
         candidates_per_prompt=candidate_count, sizes_by_method=sizes,
         seed=contract["methods"]["main_sampling_seed"],
+        eligible_mask=eligible,
     )
     output = Path(output_dir)
     receipt_path, joint_path = output / "receipt.json", output / "joint_receipt.json"
     if receipt_path.is_file():
-        verify_receipt(receipt_path, expected_stage="sample_main_manifests")
-        return _read_json(joint_path)
-    outputs, arm_hashes = [], {}
+        verify_receipt(receipt_path, expected_stage=receipt_stage)
+        existing = _read_json(joint_path)
+        if existing.get("eligibility_mask_sha256") != eligibility["mask_sha256"]:
+            raise ValueError(
+                "Existing main manifests predate the eligible-edge contract; "
+                "use a new continuation run root"
+            )
+        return existing
+    outputs, arm_hashes, observation_catalog = [], {}, []
+    namespace_sha_by_method = {}
+    occurrence_index = 0
     for method, arm in sampled["arms"].items():
         path = output / f"{method}.json"
+        namespace_sha = _hash_json({
+            "protocol": "graph_dpo_main_arm_observation_namespace_v1",
+            "pool_sha256": pool["pool_sha256"],
+            "joint_sha256": sampled["joint_receipt"]["joint_sha256"],
+            "method": method,
+            "selected_indices_sha256": arm["sampling_receipt"][
+                "selected_indices_sha256"
+            ],
+        })
+        namespace_sha_by_method[method] = namespace_sha
+        occurrences = []
+        for draw_index, (edge_index, edge) in enumerate(zip(
+            arm["edge_indices"].tolist(), arm["edges"].tolist()
+        )):
+            observation_id = canonical_observation_id(
+                pool["pool_sha256"],
+                edge,
+                phase="main",
+                namespace_sha256=namespace_sha,
+                occurrence_index=draw_index,
+            )
+            canonical_id = canonical_edge_id(
+                pool["pool_sha256"], edge, phase="main"
+            )
+            occurrences.append({
+                "draw_index": draw_index,
+                "occurrence_index": occurrence_index,
+                "observation_id": observation_id,
+                "canonical_edge_id": canonical_id,
+                "edge_index": edge_index,
+                "edge": edge,
+            })
+            observation_catalog.append({
+                "observation_id": observation_id,
+                "canonical_edge_id": canonical_id,
+                "observation_namespace_sha256": namespace_sha,
+                "edge": edge,
+            })
+            occurrence_index += 1
         body = {
             "protocol": SELECTION_PROTOCOL, "method": method,
             "pool_sha256": pool["pool_sha256"],
+            "eligibility_mask_sha256": eligibility["mask_sha256"],
             "design_sha256": {
                 "pilot_graph": graph_report["design_sha256"],
                 "han_goyal_ma_v2_global": ma_report["design_sha256"],
             },
             "edge_indices": arm["edge_indices"].tolist(),
             "edges": arm["edges"].tolist(),
+            "observation_namespace_sha256": namespace_sha,
+            "occurrences": occurrences,
+            "observation_ids": [row["observation_id"] for row in occurrences],
             "sampling_receipt": arm["sampling_receipt"],
         }
         body["manifest_sha256"] = _hash_json(body)
         _publish_json(path, body)
         outputs.append(path)
         arm_hashes[method] = body["manifest_sha256"]
-    union = sorted(set().union(*(
-        set(sampled["arms"][method]["edge_indices"].tolist()) for method in sampled["arms"]
-    )))
-    canonical = sampled["canonical_edges"]
-    union_path = output / "main_union.json"
-    union_body = {
-        "protocol": SELECTION_PROTOCOL, "method": "main_union",
+    catalog_path = output / "main_observations.json"
+    observation_catalog.sort(key=lambda row: row["observation_id"])
+    catalog_body = {
+        "protocol": SELECTION_PROTOCOL, "method": "main_occurrences",
         "pool_sha256": pool["pool_sha256"],
-        "edge_indices": union, "edges": canonical[union].tolist(),
-        "union_size": len(union), "per_method_manifest_sha256": arm_hashes,
-        "cross_arm_same_edge_shared_label": True,
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
+        "observation_namespace_protocol": (
+            "graph_dpo_main_arm_observation_namespace_v1"
+        ),
+        "observation_namespace_sha256_by_method": namespace_sha_by_method,
+        "observations": observation_catalog,
+        "observation_count": len(observation_catalog),
+        "per_method_manifest_sha256": arm_hashes,
+        "same_edge_occurrences_share_label": False,
+        "method_blind": True,
     }
-    union_body["manifest_sha256"] = _hash_json(union_body)
-    _publish_json(union_path, union_body)
-    outputs.append(union_path)
+    catalog_body["manifest_sha256"] = _hash_json(catalog_body)
+    _publish_json(catalog_path, catalog_body)
+    outputs.append(catalog_path)
     joint = {
         **sampled["joint_receipt"], "pool_sha256": pool["pool_sha256"],
+        "eligibility_protocol": eligibility["protocol"],
+        "eligibility_mask_sha256": eligibility["mask_sha256"],
         "design_sha256": {
             "pilot_graph": graph_report["design_sha256"],
             "han_goyal_ma_v2_global": ma_report["design_sha256"],
         },
         "manifest_sha256_by_method": arm_hashes,
-        "main_union_size": len(union),
-        "main_union_manifest_sha256": union_body["manifest_sha256"],
+        "observation_namespace_sha256_by_method": namespace_sha_by_method,
+        "main_observation_count": len(observation_catalog),
+        "main_observation_manifest_sha256": catalog_body["manifest_sha256"],
     }
     joint["artifact_sha256"] = _hash_json(joint)
     _publish_json(joint_path, joint)
     outputs.append(joint_path)
     _receipt(
-        receipt_path, stage="sample_main_manifests",
+        receipt_path, stage=receipt_stage,
         inputs=[
             Path(pool_dir) / "receipt.json", design_root / "pilot_graph.receipt.json",
             design_root / "han_goyal_ma_v2_global.receipt.json",
+            *_eligibility_receipt_inputs(contract, pool_dir),
         ],
         outputs=outputs, metadata={"artifact_sha256": joint["artifact_sha256"]},
     )
@@ -1097,7 +1377,7 @@ MANUAL_LABEL_IMPORT_STAGES = {
 
 def seal_manual_label_import(plan, stage, authorization, *,
                              authorization_token, confirm_plan_sha256,
-                             completed_receipts):
+                             completed_receipts, ledger_path=None):
     """Validate and seal one locally completed API-label import.
 
     Manual imports are intentionally forbidden to the cluster stage launcher.
@@ -1105,19 +1385,30 @@ def seal_manual_label_import(plan, stage, authorization, *,
     the same plan-bound authorization and dependency checks before publishing
     a DAG receipt.
     """
-    from .api_dispatch import import_label_results
+    from .api_dispatch import (
+        import_label_results,
+        seal_phase_settlement,
+        verify_pilot_settlement_in_shared_ledger,
+        verify_plan_api_ledger,
+    )
+    from .dependency_audit import verify_stage_dependency_outputs
+    from .protocol_guard import require_continuation_execution
     from .orchestrator import (
         stage_admission,
         validate_execution_authorization,
         validate_stage_receipt,
     )
 
+    require_continuation_execution(
+        plan=plan, operation="manual label import",
+    )
     if stage not in MANUAL_LABEL_IMPORT_STAGES:
         raise ValueError(
             "Manual label sealing is limited to pilot_label_import or "
             "main_label_import"
         )
     admission = stage_admission(plan, stage, completed_receipts, execute=False)
+    verify_stage_dependency_outputs(plan, stage, completed_receipts)
     already_complete = stage in completed_receipts
     if already_complete:
         validate_stage_receipt(
@@ -1140,11 +1431,23 @@ def seal_manual_label_import(plan, stage, authorization, *,
     label_root = root / "labels" / phase
     packet = label_root / "packet.json"
     results = label_root / "results.jsonl"
+    ledger = (root / "labels" / "api_budget.sqlite").resolve()
+    if ledger_path is not None and Path(ledger_path).resolve() != ledger:
+        raise ValueError(
+            "Continuation v3 manual import requires the canonical shared ledger"
+        )
+    verify_plan_api_ledger(plan, ledger)
+    if phase == "main":
+        verify_pilot_settlement_in_shared_ledger(plan)
+    settlement = label_root / "settlement.json"
     labels = label_root / "labels.json"
-    artifact = import_label_results(packet, results, labels)
+    seal_phase_settlement(packet, results, ledger, settlement, plan=plan)
+    artifact = import_label_results(
+        packet, results, settlement, labels, plan=plan, ledger_path=ledger,
+    )
     dag = _publish_dag_receipt(
         plan, stage, completed_receipts,
-        inputs=[packet, results], outputs=[labels],
+        inputs=[packet, results], outputs=[labels, settlement],
     )
     return {
         "stage": stage,
@@ -1167,15 +1470,26 @@ def execute_science_stage(plan, stage, config, profile, authorization, *,
     Authorization and dependency admission are checked before a model is
     loaded.  Paid dispatch and all DPO stages intentionally live elsewhere.
     """
-    from .api_dispatch import export_label_packet
+    from .api_dispatch import (
+        export_label_packet,
+        initialize_plan_api_ledger,
+        verify_plan_api_ledger,
+    )
+    from .dependency_audit import verify_stage_dependency_outputs
     from .dpo_train import validate_warmup_checkpoint
     from .orchestrator import stage_admission
+    from .protocol_guard import require_continuation_execution
+
+    require_continuation_execution(
+        plan=plan, config=config, operation="scientific stage execution",
+    )
 
     admission = stage_admission(
         plan, stage, completed_receipts, execute=True,
         authorization=authorization, authorization_token=authorization_token,
         confirm_plan_sha256=confirm_plan_sha256,
     )
+    verify_stage_dependency_outputs(plan, stage, completed_receipts)
     contract = _contract(config)
     root = Path(plan["run_root"])
     if not root.is_absolute():
@@ -1226,25 +1540,41 @@ def execute_science_stage(plan, stage, config, profile, authorization, *,
             plan, stage, completed_receipts,
             inputs=[prompts / "receipt.json"], outputs=[internal],
         )
+    elif stage == "eligibility_prepare":
+        value = prepare_eligibility_artifacts(contract, pool)
+        internal = pool / "eligibility.receipt.json"
+        dag = _publish_dag_receipt(
+            plan, stage, completed_receipts,
+            inputs=[pool / "receipt.json"], outputs=[internal],
+        )
     elif stage == "warmup_manifest":
         value = make_warmup_artifacts(contract, pool, selection_pilot)
         internal = selection_pilot / "receipt.json"
         dag = _publish_dag_receipt(
             plan, stage, completed_receipts,
-            inputs=[pool / "receipt.json"], outputs=[internal],
+            inputs=[
+                pool / "receipt.json",
+                *_eligibility_receipt_inputs(contract, pool),
+            ], outputs=[internal],
         )
     elif stage == "pilot_label_export":
+        verify_receipt(
+            selection_pilot / "receipt.json", expected_stage="warmup_manifest",
+        )
         manifest = _read_json(selection_pilot / "warmup_manifest.json")
-        pool_manifest = _read_json(pool / "manifest.json")
+        ledger = initialize_plan_api_ledger(plan)
+        ledger_sidecar = Path(ledger["contract"]["sidecar_path"])
         packet = root / "labels" / "pilot" / "packet.json"
         value = export_label_packet(
-            packet, pool_sha256=pool_manifest["pool_sha256"], phase="pilot",
+            packet, pool_sha256=manifest["pool_sha256"], phase="pilot",
             edges=manifest["edges"],
+            observation_ids=manifest["observation_ids"],
             prompt_records=_api_prompt_records(selection_pilot / "prompt_records.jsonl"),
         )
         dag = _publish_dag_receipt(
             plan, stage, completed_receipts,
-            inputs=[selection_pilot / "receipt.json"], outputs=[packet],
+            inputs=[selection_pilot / "receipt.json"],
+            outputs=[packet, ledger_sidecar],
         )
     elif stage == "pilot_forward_shards":
         if type(array_index) is not int or not 0 <= array_index < DEFAULT_SHARDS:
@@ -1288,7 +1618,10 @@ def execute_science_stage(plan, stage, config, profile, authorization, *,
         internal = design / "pilot_graph.receipt.json"
         dag = _publish_dag_receipt(
             plan, stage, completed_receipts,
-            inputs=[pool / "receipt.json", forward_pilot / "receipt.json"],
+            inputs=[
+                pool / "receipt.json", forward_pilot / "receipt.json",
+                *_eligibility_receipt_inputs(contract, pool),
+            ],
             outputs=[internal],
         )
     elif stage == "willma_design_solve":
@@ -1296,9 +1629,12 @@ def execute_science_stage(plan, stage, config, profile, authorization, *,
         internal = design / "han_goyal_ma_v2_global.receipt.json"
         dag = _publish_dag_receipt(
             plan, stage, completed_receipts,
-            inputs=[pool / "receipt.json"], outputs=[internal],
+            inputs=[
+                pool / "receipt.json",
+                *_eligibility_receipt_inputs(contract, pool),
+            ], outputs=[internal],
         )
-    elif stage == "mixed_size_manifests":
+    elif stage in {"mixed_size_manifests", "main_occurrence_manifests"}:
         value = sample_main_manifests(contract, pool, design, selection_main)
         internal = selection_main / "receipt.json"
         dag = _publish_dag_receipt(
@@ -1306,15 +1642,35 @@ def execute_science_stage(plan, stage, config, profile, authorization, *,
             inputs=[
                 pool / "receipt.json", design / "pilot_graph.receipt.json",
                 design / "han_goyal_ma_v2_global.receipt.json",
+                *_eligibility_receipt_inputs(contract, pool),
             ], outputs=[internal],
         )
     elif stage == "main_label_export":
-        manifest = _read_json(selection_main / "main_union.json")
-        pool_manifest = _read_json(pool / "manifest.json")
+        verify_receipt(
+            selection_main / "receipt.json",
+            expected_stage=(
+                "sample_main_occurrence_manifests"
+                if contract.get("protocol")
+                == "hh_fixed_pool_graph_dpo_continuation_v3"
+                else "sample_main_manifests"
+            ),
+        )
+        verify_receipt(
+            selection_pilot / "receipt.json", expected_stage="warmup_manifest",
+        )
+        verify_plan_api_ledger(plan)
+        manifest = _read_json(selection_main / "main_observations.json")
+        warmup_manifest = _read_json(
+            selection_pilot / "warmup_manifest.json"
+        )
+        if manifest.get("pool_sha256") != warmup_manifest.get("pool_sha256"):
+            raise ValueError("Pilot and main selections belong to different pools")
         packet = root / "labels" / "main" / "packet.json"
+        observations = manifest["observations"]
         value = export_label_packet(
-            packet, pool_sha256=pool_manifest["pool_sha256"], phase="main",
-            edges=manifest["edges"],
+            packet, pool_sha256=manifest["pool_sha256"], phase="main",
+            edges=[row["edge"] for row in observations],
+            observation_ids=[row["observation_id"] for row in observations],
             prompt_records=_api_prompt_records(selection_pilot / "prompt_records.jsonl"),
         )
         dag = _publish_dag_receipt(

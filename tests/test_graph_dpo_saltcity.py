@@ -163,7 +163,7 @@ def test_profile_rejects_ifeval_assets_outside_hf_cache():
         validate_profile(changed)
 
 
-def test_resumable_dispatch_submits_only_implemented_preflight(tmp_path):
+def test_legacy_v2_dispatch_is_audit_only_and_cannot_submit(tmp_path):
     plan, authorization, profile = setup_contract()
     token = authorization["authorization_sha256"]
     dispatch = dispatch_manifest(
@@ -180,23 +180,14 @@ def test_resumable_dispatch_submits_only_implemented_preflight(tmp_path):
         return SimpleNamespace(stdout="12345\n")
 
     state_path = tmp_path / "dispatch-state.json"
-    result = submit_dispatch(
-        dispatch, plan, profile, authorization, token=token,
-        confirm_plan_sha256=plan["plan_sha256"], state_path=state_path,
-        runner=runner,
-    )
-    assert result["submitted"] == [{
-        "stage": "preflight", "job_id": "12345",
-        "command_sha256": dispatch["commands"][0]["command_sha256"],
-    }]
-    assert len(calls) == 1
-    assert state_path.is_file()
-
-    repeated = submit_dispatch(
-        dispatch, plan, profile, authorization, token=token,
-        confirm_plan_sha256=plan["plan_sha256"], state_path=state_path,
-        runner=runner,
-    )
-    assert repeated["submitted"] == []
-    assert len(calls) == 1
+    assert plan["execution"]["protocol_mode"] == "legacy_v2_audit_only"
+    assert plan["execution"]["stage_execution_supported"] is False
+    with pytest.raises(RuntimeError, match="disabled for v2"):
+        submit_dispatch(
+            dispatch, plan, profile, authorization, token=token,
+            confirm_plan_sha256=plan["plan_sha256"], state_path=state_path,
+            runner=runner,
+        )
+    assert calls == []
+    assert not state_path.exists()
 

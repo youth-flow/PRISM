@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from prism.graph_dpo.cli import main
+from prism.graph_dpo.api_labeling import canonical_observation_id
 from prism.graph_dpo.config import load_config
 from prism.graph_dpo.orchestrator import (
     DPO_STAGES,
@@ -91,10 +92,17 @@ def test_dag_separates_adaptive_and_direct_training_paths():
         "candidate_pool_merge", "graph_design_solve", "willma_design_solve",
     ]
     assert stages["dpo_ours_continuation"]["dependencies"] == [
-        "dpo_ours_warmup", "main_label_import",
+        "dpo_ours_warmup", "mixed_size_manifests", "main_label_import",
     ]
-    assert stages["dpo_willma_direct"]["dependencies"] == ["main_label_import"]
-    assert stages["dpo_uniform_direct"]["dependencies"] == ["main_label_import"]
+    assert stages["dpo_ours_warmup"]["dependencies"] == [
+        "warmup_manifest", "pilot_label_import",
+    ]
+    assert stages["dpo_willma_direct"]["dependencies"] == [
+        "mixed_size_manifests", "main_label_import",
+    ]
+    assert stages["dpo_uniform_direct"]["dependencies"] == [
+        "mixed_size_manifests", "main_label_import",
+    ]
     assert "dpo_ours_warmup" not in stages["dpo_willma_direct"]["dependencies"]
     assert plan["fairness"]["adaptive_step_intervals"] == [[0, 32], [32, 288]]
     assert plan["fairness"]["direct_step_interval"] == [0, 288]
@@ -235,11 +243,18 @@ def test_cli_writes_plan_and_rejects_execute(tmp_path, capsys):
 
 def test_cli_label_export_dispatch_dry_run_and_status(tmp_path, capsys):
     edges = tmp_path / "edges.json"
+    observation_ids = tmp_path / "observation-ids.json"
     prompts = tmp_path / "prompts.json"
     packet = tmp_path / "packet.json"
     ledger = tmp_path / "budget.sqlite"
     results = tmp_path / "results.jsonl"
     edges.write_text("[[0,0,1]]", encoding="utf-8")
+    observation_ids.write_text(json.dumps([
+        canonical_observation_id(
+            "a" * 64, [0, 0, 1], phase="pilot",
+            namespace_sha256="b" * 64, occurrence_index=0,
+        )
+    ]), encoding="utf-8")
     prompts.write_text(json.dumps({
         "0": {
             "conversation": [{"role": "user", "content": "Help."}],
@@ -249,6 +264,7 @@ def test_cli_label_export_dispatch_dry_run_and_status(tmp_path, capsys):
     main([
         "label-export", "--pool-sha256", "a" * 64, "--phase", "pilot",
         "--edges-json", str(edges), "--prompt-records-json", str(prompts),
+        "--observation-ids-json", str(observation_ids),
         "--packet", str(packet),
     ])
     exported = json.loads(capsys.readouterr().out)

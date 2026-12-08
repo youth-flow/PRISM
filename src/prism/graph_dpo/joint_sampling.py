@@ -1,9 +1,10 @@
-"""Sample the adaptive and direct graph-DPO arms with edge-keyed noise.
+"""Sample the adaptive and direct graph-DPO arms with shared iid draws.
 
 All methods are bound to one prompt-major canonical edge order.  A single
-Gumbel vector is generated over that full order and reused for every arm, so
-``seed`` denotes the same random key for a given edge even if method supports
-differ.  The graph distribution is deliberately accepted as ``(M, C(k,2))``
+sequence of uniform variates is reused by every arm and transformed through
+each arm's CDF.  Draws are with replacement, avoiding the inclusion cap that
+fixed-size sampling without replacement would add to the oracle.  The graph
+distribution is deliberately accepted as ``(M, C(k,2))``
 and flattened in C order only after the canonical layout has been checked.
 The adaptive graph arm takes ``n2`` edges after its warmup; the Ma and uniform
 controls each take the full ``N`` edges directly from the start policy.
@@ -14,16 +15,17 @@ from itertools import combinations
 
 import numpy as np
 
-from prism.weighted_sampling import PROTOCOL as GUMBEL_PROTOCOL
-
-
-PROTOCOL = "graph_dpo_mixed_size_common_gumbel_v2"
+from prism.graph_dpo.eligibility import (
+    eligibility_sha256,
+    validate_eligible_mask,
+)
+PROTOCOL = "graph_dpo_mixed_size_common_uniform_with_replacement_v4"
 METHODS = (
     "pilot_graph",
     "han_goyal_ma_v2_global",
     "uniform_global",
 )
-WARMUP_PROTOCOL = "graph_dpo_per_prompt_uniform_warmup_v1"
+WARMUP_PROTOCOL = "graph_dpo_per_prompt_uniform_eligible_warmup_v2"
 
 
 def _sha(array, dtype):
@@ -52,47 +54,50 @@ def _edge_order(value, expected, name):
     return edges
 
 
-def _distribution(value, edge_count, size, name):
+def _distribution(value, edge_count, name):
     weights = np.asarray(value, dtype=np.float64)
     if (weights.shape != (edge_count,) or not np.isfinite(weights).all()
             or np.any(weights < 0)):
         raise ValueError(f"{name} must be a finite nonnegative edge distribution")
     if not np.isclose(weights.sum(dtype=np.float64), 1.0, rtol=0, atol=1e-12):
         raise ValueError(f"{name} must sum to one")
-    if np.count_nonzero(weights > 0) < size:
-        raise ValueError(f"{name} has insufficient positive support for the sample")
     return weights
 
 
-def _sample_with_common_keys(weights, keys, size, seed):
+def _sample_with_common_draws(weights, draws, size, seed):
     positive = np.flatnonzero(weights > 0)
-    scores = np.log(weights[positive]) + keys[positive]
-    order = positive[np.argsort(-scores, kind="stable")]
-    selected = order[:size]
-
-    ordered_log_weights = np.log(weights[order])
-    remaining_log_mass = np.logaddexp.accumulate(
-        ordered_log_weights[::-1]
-    )[::-1]
-    base = ordered_log_weights[:size] - remaining_log_mass[0]
-    conditional = ordered_log_weights[:size] - remaining_log_mass[:size]
+    probabilities = weights[positive].astype(np.float64, copy=True)
+    probabilities /= probabilities.sum(dtype=np.float64)
+    cdf = np.cumsum(probabilities, dtype=np.float64)
+    cdf[-1] = 1.0
+    local = np.searchsorted(cdf, draws[:size], side="right")
+    selected = positive[local].astype(np.int64)
+    if np.any(weights[selected] <= 0):
+        raise RuntimeError("Inverse-CDF sampling selected a zero-mass edge")
     return selected, {
-        "protocol": GUMBEL_PROTOCOL,
+        "protocol": "weighted_with_replacement_inverse_cdf_v1",
         "joint_protocol": PROTOCOL,
         "seed": seed,
         "size": size,
         "pool_size": len(weights),
-        "positive_support": len(positive),
+        "positive_support": int(np.count_nonzero(weights > 0)),
         "weights_sha256": _sha(weights, "<f8"),
         "ordered_indices": selected.tolist(),
         "selected_indices_sha256": _sha(selected, "<i8"),
-        "base_log_probabilities": base.tolist(),
-        "conditional_log_probabilities": conditional.tolist(),
+        "draw_log_probabilities": np.log(weights[selected]).tolist(),
+        "with_replacement": True,
+        "independent_draws_within_arm": True,
         "inclusion_probabilities": None,
     }
 
 
-def sample_uniform_warmup(prompt_count, candidates_per_prompt, *, seed):
+def sample_uniform_warmup(
+    prompt_count,
+    candidates_per_prompt,
+    *,
+    seed,
+    eligible_mask=None,
+):
     """Select one independent uniform edge per prompt for the graph warmup.
 
     A domain-separated RNG stream prevents the warmup keys from accidentally
@@ -107,12 +112,21 @@ def sample_uniform_warmup(prompt_count, candidates_per_prompt, *, seed):
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
     per_prompt = candidates_per_prompt * (candidates_per_prompt - 1) // 2
+    if eligible_mask is None:
+        eligible = np.ones((prompt_count, per_prompt), dtype=bool)
+    else:
+        eligible = validate_eligible_mask(
+            eligible_mask,
+            prompt_count,
+            candidates_per_prompt,
+            require_connected=True,
+        )
     edges = _canonical_edges(prompt_count, candidates_per_prompt)
     # SeedSequence provides deterministic domain separation without relying on
     # process-randomized Python hashes.
     rng = np.random.default_rng(np.random.SeedSequence([seed, 0x50524D57]))
     keys = rng.gumbel(size=(prompt_count, per_prompt)).astype(np.float64)
-    local = np.argmax(keys, axis=1).astype(np.int64)
+    local = np.argmax(np.where(eligible, keys, -np.inf), axis=1).astype(np.int64)
     selected = np.arange(prompt_count, dtype=np.int64) * per_prompt + local
     return {
         "edges": edges[selected],
@@ -124,6 +138,11 @@ def sample_uniform_warmup(prompt_count, candidates_per_prompt, *, seed):
             "prompts": prompt_count,
             "candidates_per_prompt": candidates_per_prompt,
             "edges_per_prompt": per_prompt,
+            "eligible_edges": int(eligible.sum()),
+            "minimum_eligible_edges_per_prompt": int(eligible.sum(axis=1).min()),
+            "eligibility_mask_sha256": eligibility_sha256(
+                eligible, prompt_count, candidates_per_prompt
+            ),
             "one_edge_per_prompt": True,
             "selected_indices_sha256": _sha(selected, "<i8"),
             "domain_separated_gumbel_keys_sha256": _sha(keys, "<f8"),
@@ -142,6 +161,7 @@ def sample_three_arms(
     candidates_per_prompt,
     sizes_by_method,
     seed,
+    eligible_mask=None,
 ):
     """Select one adaptive ``n2`` and two direct ``N`` manifests jointly.
 
@@ -172,38 +192,56 @@ def sample_three_arms(
     _edge_order(ma_edges, expected_edges, "ma_edges")
     _edge_order(uniform_edges, expected_edges, "uniform_edges")
     edge_count = len(expected_edges)
-    if any(size > edge_count for size in sizes_by_method.values()):
-        raise ValueError("an arm size cannot exceed the canonical edge pool")
-
+    if eligible_mask is None:
+        eligible = np.ones(graph.shape, dtype=bool)
+    else:
+        eligible = validate_eligible_mask(
+            eligible_mask,
+            graph.shape[0],
+            candidates_per_prompt,
+            require_connected=True,
+        )
+    eligible_flat = eligible.reshape(-1, order="C")
     # C-order is prompt-major, then the lexicographic combinations order used
     # by both graph_oracle and will_ma.complete_edge_design.
     weights = {
-        METHODS[0]: _distribution(graph.reshape(-1, order="C"), edge_count,
-                                  sizes_by_method[METHODS[0]],
-                                  "graph_weights"),
-        METHODS[1]: _distribution(ma_weights, edge_count,
-                                  sizes_by_method[METHODS[1]], "ma_weights"),
-        METHODS[2]: _distribution(uniform_weights, edge_count,
-                                  sizes_by_method[METHODS[2]],
-                                  "uniform_weights"),
+        METHODS[0]: _distribution(
+            graph.reshape(-1, order="C"), edge_count, "graph_weights"
+        ),
+        METHODS[1]: _distribution(
+            ma_weights, edge_count, "ma_weights"
+        ),
+        METHODS[2]: _distribution(
+            uniform_weights, edge_count, "uniform_weights"
+        ),
     }
-    expected_uniform = np.full(edge_count, 1 / edge_count, dtype=np.float64)
+    for name, distribution in weights.items():
+        if np.any(distribution[~eligible_flat] != 0):
+            raise ValueError(f"{name} assigns mass to an ineligible edge")
+    expected_uniform = eligible_flat.astype(np.float64)
+    expected_uniform /= expected_uniform.sum()
     if not np.array_equal(weights[METHODS[2]], expected_uniform):
-        raise ValueError("uniform_weights must be exactly global-uniform")
-
-    keys = np.random.default_rng(seed).gumbel(size=edge_count).astype(np.float64)
-    if not np.isfinite(keys).all():
-        raise RuntimeError("Nonfinite common Gumbel key")
+        raise ValueError(
+            "uniform_weights must be exactly global-uniform over eligible edges"
+        )
+    maximum_size = max(sizes_by_method.values())
+    draws = np.random.default_rng(seed).random(maximum_size).astype(np.float64)
+    if not np.isfinite(draws).all() or np.any((draws < 0) | (draws >= 1)):
+        raise RuntimeError("Invalid common uniform draw")
     edge_order_sha = _sha(expected_edges, "<i8")
-    key_sha = _sha(keys, "<f8")
+    draw_sha = _sha(draws, "<f8")
+    mask_sha = eligibility_sha256(
+        eligible, graph.shape[0], candidates_per_prompt
+    )
     arms = {}
     for method in METHODS:
-        selected, receipt = _sample_with_common_keys(
-            weights[method], keys, sizes_by_method[method], seed
+        selected, receipt = _sample_with_common_draws(
+            weights[method], draws, sizes_by_method[method], seed
         )
         receipt.update(
             canonical_edge_order_sha256=edge_order_sha,
-            common_gumbel_keys_sha256=key_sha,
+            common_uniform_draws_sha256=draw_sha,
+            eligibility_mask_sha256=mask_sha,
         )
         arms[method] = {
             "edge_indices": selected,
@@ -217,7 +255,7 @@ def sample_three_arms(
         for method in METHODS
     }
     joint_material = "\0".join([
-        PROTOCOL, str(seed), edge_order_sha, key_sha,
+        PROTOCOL, str(seed), edge_order_sha, draw_sha, mask_sha,
         *(f"{method}:{sizes_by_method[method]}:{selection_hashes[method]}"
           for method in METHODS),
     ]).encode()
@@ -231,9 +269,13 @@ def sample_three_arms(
             "seed": seed,
             "sizes_by_method": dict(sizes_by_method),
             "pool_size": edge_count,
+            "eligible_pool_size": int(eligible_flat.sum()),
             "canonical_edge_order": "prompt_major_lexicographic_pairs",
             "canonical_edge_order_sha256": edge_order_sha,
-            "common_gumbel_keys_sha256": key_sha,
+            "common_uniform_draws_sha256": draw_sha,
+            "maximum_draws": maximum_size,
+            "with_replacement": True,
+            "eligibility_mask_sha256": mask_sha,
             "selection_sha256_by_method": selection_hashes,
             "joint_sha256": hashlib.sha256(joint_material).hexdigest(),
         },

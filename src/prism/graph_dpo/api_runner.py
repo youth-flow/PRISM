@@ -27,7 +27,7 @@ REVIEW_CEILING_USD = 108.0
 CONTINGENCY_USD = HARD_CAP_USD - REVIEW_CEILING_USD
 PURPOSE = "graph_training_labels"
 CONTINGENCY_PURPOSE = "graph_label_contingency"
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 2
 MAX_OUTPUT_TOKENS = 512
 REASONING_EFFORT = "medium"
 SERVICE_TIER = "default"
@@ -162,7 +162,11 @@ def build_bound_payload(request, conversation, candidate_responses):
         raise ValueError("request does not use the frozen model and prompt version")
     if (request.get("phase") not in {"pilot", "main"}
             or not isinstance(request.get("edge_id"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", request["edge_id"])):
+            or not re.fullmatch(r"[0-9a-f]{64}", request["edge_id"])
+            or request.get("observation_id") != request["edge_id"]
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", str(request.get("canonical_edge_id", ""))
+            )):
         raise ValueError("request phase or edge identity is invalid")
     prompt_index = request.get("prompt_index")
     left, right = request.get("canonical_left"), request.get("canonical_right")
@@ -190,6 +194,8 @@ def build_bound_payload(request, conversation, candidate_responses):
         evidence_sha = _sha256_json(evidence)
         prompt_contract = {
             "edge_id": request["edge_id"],
+            "observation_id": request["observation_id"],
+            "canonical_edge_id": request["canonical_edge_id"],
             "phase": request["phase"],
             "prompt_index": prompt_index,
             "canonical_left": left,
@@ -203,7 +209,7 @@ def build_bound_payload(request, conversation, candidate_responses):
         }
         prompt_sha = _sha256_json(prompt_contract)
         identity = {
-            "protocol": "openai_pairwise_abba_binary_v1",
+            "protocol": "openai_pairwise_abba_occurrence_binary_v2",
             "request_type": "strict_binary_adjudication",
             "prompt_contract_sha256": prompt_sha,
             "evidence_sha256": evidence_sha,
@@ -280,13 +286,13 @@ def worst_case_cost_usd(label_observation_keys, *, max_input_tokens,
     return attempts * per_attempt / 1_000_000
 
 
-def dry_run_plan(*, pilot_edges, main_union_edges, max_input_tokens):
+def dry_run_plan(*, pilot_edges, main_occurrences, max_input_tokens):
     """Return a no-network cost and request ceiling receipt."""
     for value, name in ((pilot_edges, "pilot_edges"),
-                        (main_union_edges, "main_union_edges")):
+                        (main_occurrences, "main_occurrences")):
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
-    keys = pilot_edges + main_union_edges
+    keys = pilot_edges + main_occurrences
     if keys < 1:
         raise ValueError("At least one label observation is required")
     maximum = worst_case_cost_usd(keys, max_input_tokens=max_input_tokens)

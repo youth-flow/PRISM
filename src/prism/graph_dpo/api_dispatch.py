@@ -13,11 +13,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Lock, RLock
 from urllib.error import HTTPError, URLError
 
 from prism.api_budget import (
-    BudgetExceeded, BudgetTransport, DispatchPaused, USDBudget,
+    PRICE_DATE, BudgetExceeded, BudgetTransport, DispatchPaused, USDBudget,
+    request_reservation, usage_micro_usd,
 )
 from prism.io import digest, dump
 
@@ -32,10 +34,12 @@ from .api_runner import (
     API_KEY_ENV,
     CONSERVATIVE_MAX_INPUT_TOKENS,
     ENDPOINT,
+    HARD_CAP_USD,
     MAX_ATTEMPTS,
     MODEL,
     PROMPT_VERSION,
     PURPOSE,
+    REVIEW_CEILING_USD,
     build_bound_payload,
     create_budget,
     labeling_profile,
@@ -46,9 +50,12 @@ from .api_runner import (
 )
 
 
-PACKET_PROTOCOL = "graph_dpo_openai_label_packet_v1"
-RESULT_PROTOCOL = "graph_dpo_openai_label_result_v1"
-IMPORT_PROTOCOL = "graph_dpo_binary_label_import_v1"
+PACKET_PROTOCOL = "graph_dpo_openai_occurrence_label_packet_v2"
+RESULT_PROTOCOL = "graph_dpo_openai_occurrence_label_result_v2"
+IMPORT_PROTOCOL = "graph_dpo_binary_occurrence_label_import_v2"
+SETTLEMENT_PROTOCOL = "graph_dpo_phase_settlement_evidence_v1"
+API_AUTHORIZATION_PROTOCOL = "graph_dpo_plan_api_dispatch_authorization_v1"
+LEDGER_CONTRACT_PROTOCOL = "graph_dpo_shared_api_ledger_contract_v1"
 TIMEOUT_SECONDS = 180
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RESULT_LOCKS = {}
@@ -91,16 +98,31 @@ def _prompt_record(prompt_records, prompt_index):
     return conversation, responses
 
 
-def export_label_packet(path, *, pool_sha256, phase, edges, prompt_records):
+def export_label_packet(
+    path,
+    *,
+    pool_sha256,
+    phase,
+    edges,
+    prompt_records,
+    observation_ids=None,
+):
     """Freeze exact AB/BA payloads for one ``pilot`` or ``main`` namespace.
 
     ``prompt_records`` maps integer prompt indices to ``conversation`` and an
     integer-keyed ``candidate_responses`` mapping.  Only the two responses used
     by each edge are copied into the packet context; no credential is read.
     """
+    if observation_ids is None or len(observation_ids) != len(edges):
+        raise ValueError("Explicit selection observation_ids are required")
+    ordered = sorted(
+        zip(observation_ids, edges), key=lambda item: item[0]
+    )
+    ordered_ids = [item[0] for item in ordered]
+    ordered_edges = [item[1] for item in ordered]
     requests = build_ab_ba_request_plan(
-        pool_sha256, edges, phase=phase, model=MODEL,
-        prompt_version=PROMPT_VERSION,
+        pool_sha256, ordered_edges, phase=phase, model=MODEL,
+        prompt_version=PROMPT_VERSION, observation_ids=ordered_ids,
     )
     contexts, bound_requests = [], []
     for offset in range(0, len(requests), 2):
@@ -114,6 +136,8 @@ def export_label_packet(path, *, pool_sha256, phase, edges, prompt_records):
             raise ValueError("Frozen edge candidate responses are missing or non-text")
         context = {
             "edge_id": first["edge_id"],
+            "observation_id": first["observation_id"],
+            "canonical_edge_id": first["canonical_edge_id"],
             "prompt_index": first["prompt_index"],
             "canonical_left": left,
             "canonical_right": right,
@@ -130,7 +154,7 @@ def export_label_packet(path, *, pool_sha256, phase, edges, prompt_records):
                 "bound": build_bound_payload(request, conversation, responses),
             })
     body = {
-        "schema_version": 1,
+        "schema_version": 2,
         "protocol": PACKET_PROTOCOL,
         "label_protocol": LABEL_PROTOCOL,
         "pool_sha256": pool_sha256,
@@ -167,7 +191,7 @@ def _validate_packet(packet):
     if not isinstance(packet, dict) or set(packet) != required:
         raise ValueError("Invalid graph label packet keys")
     body = {key: packet[key] for key in packet if key != "packet_id"}
-    if (packet["schema_version"] != 1 or packet["protocol"] != PACKET_PROTOCOL
+    if (packet["schema_version"] != 2 or packet["protocol"] != PACKET_PROTOCOL
             or packet["label_protocol"] != LABEL_PROTOCOL
             or packet["phase"] not in {"pilot", "main"}
             or packet["profile"] != labeling_profile()
@@ -181,7 +205,8 @@ def _validate_packet(packet):
     edge_ids, expected_requests = set(), []
     for context in contexts:
         expected = {
-            "edge_id", "prompt_index", "canonical_left", "canonical_right",
+            "edge_id", "observation_id", "canonical_edge_id", "prompt_index",
+            "canonical_left", "canonical_right",
             "conversation", "candidate_responses",
         }
         if not isinstance(context, dict) or set(context) != expected:
@@ -190,6 +215,8 @@ def _validate_packet(packet):
         prompt, left, right = (context["prompt_index"], context["canonical_left"],
                                context["canonical_right"])
         if (not isinstance(edge_id, str) or not _SHA256.fullmatch(edge_id)
+                or context["observation_id"] != edge_id
+                or not _SHA256.fullmatch(str(context["canonical_edge_id"]))
                 or edge_id in edge_ids or type(prompt) is not int or prompt < 0
                 or type(left) is not int or type(right) is not int
                 or left < 0 or left >= right or not isinstance(context["conversation"], list)
@@ -202,8 +229,13 @@ def _validate_packet(packet):
         pair = build_ab_ba_request_plan(
             packet["pool_sha256"], [[prompt, left, right]], phase=packet["phase"],
             model=MODEL, prompt_version=PROMPT_VERSION,
+            observation_ids=[context["observation_id"]],
         )
-        if any(row["edge_id"] != edge_id for row in pair):
+        if any(
+            row["edge_id"] != edge_id
+            or row["canonical_edge_id"] != context["canonical_edge_id"]
+            for row in pair
+        ):
             raise ValueError("Packet context edge identity changed")
         for request in pair:
             expected_requests.append({
@@ -224,6 +256,10 @@ def load_label_packet(path):
 
 def _dispatch_id(packet, request_id, attempt):
     return f"graph-label/{packet['phase']}/{packet['packet_id']}/{request_id}/{attempt}"
+
+
+def _wire_idempotency_key(dispatch_id):
+    return hashlib.sha256(dispatch_id.encode()).hexdigest()
 
 
 def _load_result_records(path, packet):
@@ -249,12 +285,16 @@ def _load_result_records(path, packet):
                     or type(attempt) is not int or not 0 <= attempt < MAX_ATTEMPTS
                     or row.get("dispatch_id") != _dispatch_id(packet, request["request_id"], attempt)
                     or row.get("edge_id") != request.get("edge_id")
+                    or row.get("observation_id") != request.get("observation_id")
+                    or row.get("canonical_edge_id") != request.get("canonical_edge_id")
                     or not isinstance(row.get("payload_sha256"), str)
                     or not _SHA256.fullmatch(row["payload_sha256"])
                     or row.get("outcome") not in {None, "A", "B", "TIE"}
                     or not isinstance(row.get("error"), (dict, type(None)))
                     or not isinstance(row.get("budget_receipt"), dict)
                     or row["budget_receipt"].get("dispatch_id") != row.get("dispatch_id")
+                    or row["budget_receipt"].get("wire_idempotency_key")
+                    != _wire_idempotency_key(row.get("dispatch_id", ""))
                     or (row.get("response_sha256") is not None
                         and (not isinstance(row["response_sha256"], str)
                              or not _SHA256.fullmatch(row["response_sha256"])))):
@@ -347,11 +387,41 @@ def _validate_budget_records(budget, records):
                 if status != "completed" or response is None:
                     raise ValueError("Received result is not completed in the USD ledger")
                 data = json.loads(response)
-                if (_sha256_json(data) != row["response_sha256"]
-                        or provider_request_id != row["provider_request_id"]):
-                    raise ValueError("Provider response identity changed across result ledgers")
+                _validate_authoritative_completed_result(
+                    row, data, provider_request_id,
+                )
             elif status not in {"reserved", "uncertain", "failed_no_charge"}:
                 raise ValueError("Failed result has an invalid USD ledger status")
+
+
+def _validate_authoritative_completed_result(
+    result, response, provider_request_id,
+):
+    if (
+        _sha256_json(response) != result["response_sha256"]
+        or provider_request_id != result["provider_request_id"]
+        or response.get("id") != result["response_id"]
+        or response.get("usage", {}) != result["usage"]
+    ):
+        raise ValueError("Provider response identity changed across result ledgers")
+    try:
+        parsed = parse_structured_preference(
+            response,
+            strict_binary=result["request"].get("strict_binary") is True,
+        )
+    except ValueError:
+        if (
+            result["outcome"] is not None
+            or result["error"]
+            != {"type": "malformed_response", "retryable": True}
+        ):
+            raise ValueError(
+                "Saved result does not match its malformed provider response"
+            )
+        return None, "malformed_response"
+    if result["outcome"] != parsed or result["error"] is not None:
+        raise ValueError("Saved result outcome differs from provider response")
+    return parsed, "valid_preference"
 
 
 def _result_record(packet, request, bound, attempt, receipt, *, outcome=None,
@@ -361,6 +431,8 @@ def _result_record(packet, request, bound, attempt, receipt, *, outcome=None,
         "packet_id": packet["packet_id"],
         "phase": packet["phase"],
         "edge_id": request["edge_id"],
+        "observation_id": request["observation_id"],
+        "canonical_edge_id": request["canonical_edge_id"],
         "request": request,
         "attempt": attempt,
         "dispatch_id": _dispatch_id(packet, request["request_id"], attempt),
@@ -414,7 +486,10 @@ def _dispatch_request(packet, request, context, budget_transport, key, result_pa
         raise RuntimeError("Saved request has an uncertain/nonretryable failure; inspect before resuming")
     for attempt in range(len(prior), MAX_ATTEMPTS):
         dispatch_id = _dispatch_id(packet, request["request_id"], attempt)
-        call = budget_transport.for_call(dispatch_id)
+        call = budget_transport.for_call(
+            dispatch_id,
+            idempotency_key=_wire_idempotency_key(dispatch_id),
+        )
         try:
             response, provider_request_id = call(
                 ENDPOINT, bound["payload"], key, timeout_seconds,
@@ -548,6 +623,393 @@ def label_status(packet_path, result_path, ledger_path=None):
     }
 
 
+def _plan_phase_paths(plan, phase):
+    if phase not in {"pilot", "main"}:
+        raise ValueError("phase must be pilot or main")
+    if plan.get("experiment_protocol") != "hh_fixed_pool_graph_dpo_continuation_v3":
+        raise RuntimeError(
+            "The current source executes only continuation v3; use the archived "
+            "r2 source for v2 audit/replay"
+        )
+    root = Path(plan["run_root"])
+    if not root.is_absolute():
+        raise ValueError("Plan-bound API dispatch requires an absolute run_root")
+    label_root = root / "labels"
+    phase_root = label_root / phase
+    return {
+        "root": root,
+        "packet": phase_root / "packet.json",
+        "results": phase_root / "results.jsonl",
+        "shared_ledger": label_root / "api_budget.sqlite",
+        "export_stage": (
+            "pilot_label_export" if phase == "pilot" else "main_label_export"
+        ),
+        "import_stage": (
+            "pilot_label_import" if phase == "pilot" else "main_label_import"
+        ),
+        "expected_observations": 1024 if phase == "pilot" else 26624,
+    }
+
+
+def _expected_plan_ledger_contract(plan):
+    paths = _plan_phase_paths(plan, "pilot")
+    body = {
+        "schema_version": 1,
+        "protocol": LEDGER_CONTRACT_PROTOCOL,
+        "plan_sha256": plan["plan_sha256"],
+        "experiment_protocol": plan["experiment_protocol"],
+        "run_root": str(paths["root"]),
+        "ledger_path": str(paths["shared_ledger"]),
+        "sidecar_path": str(
+            paths["shared_ledger"].with_name("api_budget.contract.json")
+        ),
+        "model": MODEL,
+        "purpose": PURPOSE,
+        "review_ceiling_usd": REVIEW_CEILING_USD,
+        "hard_cap_usd": HARD_CAP_USD,
+        "price_date": PRICE_DATE,
+    }
+    return {**body, "ledger_id": _sha256_json(body)}
+
+
+def _label_artifacts_exist(root):
+    labels = Path(root) / "labels"
+    names = ("packet.json", "results.jsonl", "settlement.json", "labels.json")
+    return any((labels / phase / name).exists()
+               for phase in ("pilot", "main") for name in names)
+
+
+def initialize_plan_api_ledger(plan):
+    """Create the one v3 USD ledger before any label packet is published."""
+    from .orchestrator import validate_plan
+
+    validate_plan(plan)
+    contract = _expected_plan_ledger_contract(plan)
+    ledger = Path(contract["ledger_path"])
+    sidecar = Path(contract["sidecar_path"])
+    if ledger.exists() or sidecar.exists():
+        if not ledger.is_file() or not sidecar.is_file():
+            raise RuntimeError("Canonical API ledger/sidecar pair is incomplete")
+        return verify_plan_api_ledger(plan)
+    if _label_artifacts_exist(contract["run_root"]):
+        raise RuntimeError(
+            "Refusing to recreate a missing canonical ledger after label artifacts exist"
+        )
+    budget = create_budget(ledger)
+    with budget.transaction() as db:
+        db.execute(
+            "CREATE TABLE graph_dpo_ledger_contract ("
+            "singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+            "ledger_id TEXT NOT NULL,plan_sha256 TEXT NOT NULL,"
+            "contract_json TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO graph_dpo_ledger_contract VALUES (1,?,?,?)",
+            (
+                contract["ledger_id"], plan["plan_sha256"],
+                json.dumps(contract, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+    _write_immutable(sidecar, contract)
+    return verify_plan_api_ledger(plan)
+
+
+def verify_plan_api_ledger(plan, ledger_path=None):
+    """Verify the canonical sidecar, generic USD contract, and DB identity."""
+    from .orchestrator import validate_plan
+
+    validate_plan(plan)
+    expected = _expected_plan_ledger_contract(plan)
+    canonical = Path(expected["ledger_path"]).resolve()
+    if ledger_path is not None and Path(ledger_path).resolve() != canonical:
+        raise ValueError("v3 label work requires the canonical shared USD ledger")
+    sidecar = Path(expected["sidecar_path"])
+    if not canonical.is_file() or not sidecar.is_file():
+        if _label_artifacts_exist(expected["run_root"]):
+            raise RuntimeError(
+                "Canonical API ledger/sidecar is missing after label artifacts exist"
+            )
+        raise FileNotFoundError("Canonical API ledger/sidecar has not been initialized")
+    if json.loads(sidecar.read_text(encoding="utf-8")) != expected:
+        raise ValueError("Canonical API ledger sidecar changed")
+    budget = USDBudget.open_existing(canonical)
+    with budget.transaction() as db:
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='graph_dpo_ledger_contract'"
+        ).fetchone()
+        row = (
+            db.execute(
+                "SELECT ledger_id,plan_sha256,contract_json "
+                "FROM graph_dpo_ledger_contract WHERE singleton=1"
+            ).fetchone()
+            if exists else None
+        )
+    encoded = json.dumps(expected, ensure_ascii=False, sort_keys=True)
+    if row != (expected["ledger_id"], plan["plan_sha256"], encoded):
+        raise ValueError("Canonical API ledger DB identity changed")
+    state = budget.state()
+    if state["limits_usd"] != {
+        "total": HARD_CAP_USD,
+        PURPOSE: REVIEW_CEILING_USD,
+        "graph_label_contingency": HARD_CAP_USD - REVIEW_CEILING_USD,
+    }:
+        raise ValueError("Canonical API ledger USD limits changed")
+    return {"contract": expected, "state": state}
+
+
+def _ledger_snapshot(ledger_path):
+    ledger = Path(ledger_path).resolve()
+    with sqlite3.connect(f"file:{ledger.as_posix()}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT id,purpose,reserved,charged,status FROM dispatch ORDER BY id"
+        ).fetchall()
+    statuses = {}
+    for row in rows:
+        statuses[row[4]] = statuses.get(row[4], 0) + 1
+    return {
+        "dispatch_count": len(rows),
+        "charged_micro_usd": sum(
+            int(row[3]) for row in rows if row[3] is not None
+        ),
+        "unresolved_reserved_micro_usd": sum(
+            int(row[2]) for row in rows if row[3] is None
+        ),
+        "committed_micro_usd": sum(
+            int(row[3] if row[3] is not None else row[2]) for row in rows
+        ),
+        "status_counts": statuses,
+        "dispatch_state_sha256": _sha256_json([
+            {
+                "dispatch_id": row[0], "purpose": row[1],
+                "reserved_micro_usd": row[2], "charged_micro_usd": row[3],
+                "status": row[4],
+            }
+            for row in rows
+        ]),
+    }
+
+
+def verify_pilot_settlement_in_shared_ledger(plan):
+    """Require the sealed pilot rows to remain in the canonical live ledger."""
+    paths = _plan_phase_paths(plan, "pilot")
+    ledger = paths["shared_ledger"]
+    verify_plan_api_ledger(plan, ledger)
+    settlement_path = paths["root"] / "labels" / "pilot" / "settlement.json"
+    packet = load_label_packet(paths["packet"])
+    records = _load_result_records(paths["results"], packet)
+    settlement = _load_phase_settlement(
+        settlement_path,
+        paths["packet"],
+        paths["results"],
+        packet,
+        records,
+        plan=plan,
+        ledger_path=ledger,
+    )
+    snapshot = settlement["ledger_snapshot"]
+    if (
+        settlement["phase"] != "pilot"
+        or settlement["dispatch_count"] != len(settlement["rows"])
+        or snapshot["dispatch_count"] != len(settlement["rows"])
+        or snapshot["unresolved_reserved_micro_usd"] != 0
+        or set(snapshot["status_counts"]) - {"completed", "failed_no_charge"}
+    ):
+        raise ValueError("Pilot settlement is not a closed pilot-only ledger state")
+    with sqlite3.connect(f"file:{Path(ledger).as_posix()}?mode=ro", uri=True) as db:
+        live_rows = {
+            row[0]: row[1:]
+            for row in db.execute(
+                "SELECT id,purpose,model,payload_sha,reserved,charged,status,"
+                "response,request_id FROM dispatch ORDER BY id"
+            ).fetchall()
+        }
+    for evidence in settlement["rows"]:
+        live = live_rows.get(evidence["dispatch_id"])
+        if live is None:
+            raise ValueError("Pilot dispatch disappeared from the shared ledger")
+        (
+            purpose, model, payload_sha, reserved, charged, status,
+            response_text, provider_request_id,
+        ) = live
+        response_sha = (
+            _sha256_json(json.loads(response_text))
+            if response_text is not None and evidence["status"] == "completed"
+            else None
+        )
+        if (
+            purpose != evidence["purpose"]
+            or model != evidence["model"]
+            or payload_sha != evidence["ledger_payload_sha256"]
+            or reserved != evidence["reserved_micro_usd"]
+            or charged != evidence["charged_micro_usd"]
+            or status != evidence["status"]
+            or response_sha != evidence["response_sha256"]
+            or provider_request_id != evidence["provider_request_id"]
+        ):
+            raise ValueError("Pilot dispatch changed in the shared ledger")
+    live_snapshot = _ledger_snapshot(ledger)
+    if (
+        live_snapshot["dispatch_count"] < snapshot["dispatch_count"]
+        or live_snapshot["charged_micro_usd"] < snapshot["charged_micro_usd"]
+        or live_snapshot["committed_micro_usd"] < snapshot["committed_micro_usd"]
+    ):
+        raise ValueError("Shared ledger cumulative state regressed after pilot")
+    return settlement
+
+
+def make_plan_api_authorization(
+    plan,
+    phase,
+    completed_receipts,
+    *,
+    authority_note,
+    nonce,
+):
+    """Create a reviewable authorization bound to one formal v3 packet."""
+    from .dependency_audit import verify_stage_dependency_outputs
+    from .orchestrator import validate_plan
+
+    validate_plan(plan)
+    paths = _plan_phase_paths(plan, phase)
+    verify_plan_api_ledger(plan, paths["shared_ledger"])
+    if phase == "main":
+        verify_pilot_settlement_in_shared_ledger(plan)
+    verify_stage_dependency_outputs(
+        plan, paths["import_stage"], completed_receipts,
+    )
+    if not isinstance(authority_note, str) or len(authority_note.strip()) < 12:
+        raise ValueError("API authority_note must explain the explicit paid action")
+    if not isinstance(nonce, str) or len(nonce) < 12:
+        raise ValueError("API authorization nonce must be at least 12 characters")
+    packet = load_label_packet(paths["packet"])
+    if (
+        packet["phase"] != phase
+        or len(packet["contexts"]) != paths["expected_observations"]
+    ):
+        raise ValueError("Formal packet observation count or phase changed")
+    body = {
+        "schema_version": 1,
+        "protocol": API_AUTHORIZATION_PROTOCOL,
+        "plan_sha256": plan["plan_sha256"],
+        "experiment_protocol": plan["experiment_protocol"],
+        "run_root": str(paths["root"]),
+        "phase": phase,
+        "export_stage": paths["export_stage"],
+        "packet_id": packet["packet_id"],
+        "packet_sha256": digest(paths["packet"]),
+        "label_observation_count": len(packet["contexts"]),
+        "shared_ledger_path": str(paths["shared_ledger"]),
+        "result_path": str(paths["results"]),
+        "model": MODEL,
+        "max_attempts": MAX_ATTEMPTS,
+        "review_ceiling_usd": REVIEW_CEILING_USD,
+        "hard_cap_usd": HARD_CAP_USD,
+        "paid_api_calls_authorized": True,
+        "network_calls_authorized": True,
+        "authority_note": authority_note.strip(),
+        "nonce": nonce,
+    }
+    return {**body, "authorization_sha256": _sha256_json(body)}
+
+
+def _validate_plan_api_authorization(plan, packet, paths, authorization, token):
+    if not isinstance(authorization, dict):
+        raise PermissionError("A dedicated API dispatch authorization is required")
+    body = {
+        key: value for key, value in authorization.items()
+        if key != "authorization_sha256"
+    }
+    expected = {
+        "schema_version": 1,
+        "protocol": API_AUTHORIZATION_PROTOCOL,
+        "plan_sha256": plan["plan_sha256"],
+        "experiment_protocol": plan["experiment_protocol"],
+        "run_root": str(paths["root"]),
+        "phase": packet["phase"],
+        "export_stage": paths["export_stage"],
+        "packet_id": packet["packet_id"],
+        "packet_sha256": digest(paths["packet"]),
+        "label_observation_count": paths["expected_observations"],
+        "shared_ledger_path": str(paths["shared_ledger"]),
+        "result_path": str(paths["results"]),
+        "model": MODEL,
+        "max_attempts": MAX_ATTEMPTS,
+        "review_ceiling_usd": REVIEW_CEILING_USD,
+        "hard_cap_usd": HARD_CAP_USD,
+        "paid_api_calls_authorized": True,
+        "network_calls_authorized": True,
+        "authority_note": authorization.get("authority_note"),
+        "nonce": authorization.get("nonce"),
+    }
+    identity = authorization.get("authorization_sha256")
+    if (
+        body != expected
+        or not isinstance(expected["authority_note"], str)
+        or len(expected["authority_note"].strip()) < 12
+        or not isinstance(expected["nonce"], str)
+        or len(expected["nonce"]) < 12
+        or identity != _sha256_json(body)
+        or token != identity
+    ):
+        raise PermissionError("Invalid or mutated API dispatch authorization")
+    return authorization
+
+
+def dispatch_plan_label_phase(
+    plan,
+    phase,
+    completed_receipts,
+    *,
+    execute=False,
+    api_authorization=None,
+    authorization_token=None,
+    environ=None,
+    transport=None,
+    timeout_seconds=TIMEOUT_SECONDS,
+    workers=1,
+):
+    """Dispatch only the plan-bound formal packet using one shared USD ledger."""
+    from .dependency_audit import verify_stage_dependency_outputs
+    from .orchestrator import validate_plan
+
+    validate_plan(plan)
+    paths = _plan_phase_paths(plan, phase)
+    verify_plan_api_ledger(plan, paths["shared_ledger"])
+    if phase == "main":
+        verify_pilot_settlement_in_shared_ledger(plan)
+    verify_stage_dependency_outputs(
+        plan, paths["import_stage"], completed_receipts,
+    )
+    packet = load_label_packet(paths["packet"])
+    if (
+        packet["phase"] != phase
+        or len(packet["contexts"]) != paths["expected_observations"]
+    ):
+        raise ValueError("Formal packet observation count or phase changed")
+    if execute:
+        _validate_plan_api_authorization(
+            plan, packet, paths, api_authorization, authorization_token,
+        )
+    result = dispatch_label_packet(
+        paths["packet"], paths["shared_ledger"], paths["results"],
+        execute=execute,
+        expected_packet_id=packet["packet_id"] if execute else None,
+        environ=environ,
+        transport=transport,
+        timeout_seconds=timeout_seconds,
+        workers=workers,
+    )
+    return {
+        **result,
+        "plan_sha256": plan["plan_sha256"],
+        "formal_plan_bound": True,
+        "packet_path": str(paths["packet"]),
+        "result_path": str(paths["results"]),
+        "shared_ledger_path": str(paths["shared_ledger"]),
+    }
+
+
 def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=False,
                           expected_packet_id=None, environ=None, transport=None,
                           timeout_seconds=TIMEOUT_SECONDS, workers=1):
@@ -664,10 +1126,310 @@ def dispatch_label_packet(packet_path, ledger_path, result_path, *, execute=Fals
     return summary
 
 
-def import_label_results(packet_path, result_path, output_path):
+def seal_phase_settlement(
+    packet_path, result_path, ledger_path, output_path, *, plan=None,
+):
+    """Freeze packet-scoped SQLite settlements before a phase import."""
+    packet = load_label_packet(packet_path)
+    records = _load_result_records(result_path, packet)
+    if not records:
+        raise ValueError("Cannot seal an empty phase result ledger")
+    for pair in _base_pairs(packet):
+        aggregate, _ = _resolved_edge(packet, pair, records)
+        if aggregate["canonical_left_label"] not in (0.0, 1.0):
+            raise ValueError("Phase settlement requires complete binary labels")
+    result_by_dispatch = {row["dispatch_id"]: row for row in records}
+    if len(result_by_dispatch) != len(records):
+        raise ValueError("Phase result dispatch identities are not unique")
+    ledger = Path(ledger_path).resolve()
+    if not ledger.is_file():
+        raise FileNotFoundError("USD ledger is missing")
+    formal_ledger = (
+        verify_plan_api_ledger(plan, ledger)["contract"]
+        if plan is not None else None
+    )
+    prefix = f"graph-label/{packet['phase']}/{packet['packet_id']}/"
+    with sqlite3.connect(f"file:{ledger.as_posix()}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT id,purpose,model,payload_sha,reserved,charged,status,"
+            "response,request_id FROM dispatch WHERE id LIKE ? ORDER BY id",
+            (prefix + "%",),
+        ).fetchall()
+    if {row[0] for row in rows} != set(result_by_dispatch):
+        raise ValueError("Phase result set and SQLite settlement set differ")
+    evidence_rows = []
+    for row in rows:
+        (
+            dispatch_id, purpose, model, payload_sha, reserved, charged,
+            status, response_text, provider_request_id,
+        ) = row
+        result = result_by_dispatch[dispatch_id]
+        context = _context_for(packet, result["observation_id"])
+        bound = build_bound_payload(
+            result["request"], context["conversation"],
+            _context_responses(context),
+        )
+        ledger_payload_sha = hashlib.sha256(
+            json.dumps(
+                bound["payload"], ensure_ascii=False, sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        if (
+            purpose != PURPOSE
+            or model != MODEL
+            or bound["payload_sha256"] != result["payload_sha256"]
+            or payload_sha != ledger_payload_sha
+            or status in {"reserved", "uncertain"}
+            or status not in {"completed", "failed_no_charge"}
+        ):
+            raise ValueError("Phase SQLite settlement identity/status changed")
+        response_sha = None
+        parsed_outcome = None
+        response_parse_status = None
+        response_id = None
+        if status == "completed":
+            if response_text is None or charged is None:
+                raise ValueError("Completed phase settlement lacks response/charge")
+            response = json.loads(response_text)
+            response_sha = _sha256_json(response)
+            response_id = response.get("id")
+            parsed_outcome, response_parse_status = (
+                _validate_authoritative_completed_result(
+                    result, response, provider_request_id,
+                )
+            )
+            if (
+                response_sha != result["response_sha256"]
+                or provider_request_id != result["provider_request_id"]
+                or response_id != result["response_id"]
+                or response.get("usage", {}) != result["usage"]
+                or charged
+                != usage_micro_usd(
+                    model, response["usage"], response.get("service_tier")
+                )
+            ):
+                raise ValueError("Phase response usage or charge changed")
+        else:
+            response_parse_status = "failed_no_charge"
+            if (
+                charged != 0
+                or result["outcome"] is not None
+                or result["response_sha256"] is not None
+                or result["response_id"] is not None
+                or result["usage"] != {}
+                or not isinstance(result["error"], dict)
+                or result["error"].get("type") != "http_error"
+            ):
+                raise ValueError("Invalid no-charge phase result")
+        evidence_rows.append({
+            "dispatch_id": dispatch_id,
+            "request_id": result["request"]["request_id"],
+            "observation_id": result["observation_id"],
+            "canonical_edge_id": result["canonical_edge_id"],
+            "attempt": result["attempt"],
+            "purpose": purpose,
+            "model": model,
+            "bound_payload_sha256": result["payload_sha256"],
+            "ledger_payload_sha256": payload_sha,
+            "reserved_micro_usd": reserved,
+            "charged_micro_usd": charged,
+            "status": status,
+            "response_sha256": response_sha,
+            "response_id": response_id,
+            "parsed_outcome": parsed_outcome,
+            "response_parse_status": response_parse_status,
+            "provider_request_id": provider_request_id,
+        })
+    body = {
+        "schema_version": 1,
+        "protocol": SETTLEMENT_PROTOCOL,
+        "packet_id": packet["packet_id"],
+        "phase": packet["phase"],
+        "packet_sha256": digest(packet_path),
+        "result_sha256": digest(result_path),
+        "ledger_binding": (
+            {
+                "ledger_id": formal_ledger["ledger_id"],
+                "plan_sha256": formal_ledger["plan_sha256"],
+                "ledger_path": formal_ledger["ledger_path"],
+                "review_ceiling_usd": formal_ledger["review_ceiling_usd"],
+                "hard_cap_usd": formal_ledger["hard_cap_usd"],
+            }
+            if formal_ledger is not None else {
+                "ledger_id": None,
+                "plan_sha256": None,
+                "ledger_path": str(ledger),
+                "review_ceiling_usd": REVIEW_CEILING_USD,
+                "hard_cap_usd": HARD_CAP_USD,
+            }
+        ),
+        "ledger_snapshot": _ledger_snapshot(ledger),
+        "dispatch_count": len(evidence_rows),
+        "rows": evidence_rows,
+    }
+    artifact = {**body, "settlement_id": _sha256_json(body)}
+    return _write_immutable(output_path, artifact)
+
+
+def _load_phase_settlement(
+    path, packet_path, result_path, packet, records, *, plan=None,
+    ledger_path=None,
+):
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    body = {key: item for key, item in value.items() if key != "settlement_id"}
+    if (
+        value.get("schema_version") != 1
+        or value.get("protocol") != SETTLEMENT_PROTOCOL
+        or value.get("packet_id") != packet["packet_id"]
+        or value.get("phase") != packet["phase"]
+        or value.get("packet_sha256") != digest(packet_path)
+        or value.get("result_sha256") != digest(result_path)
+        or not isinstance(value.get("rows"), list)
+        or value.get("dispatch_count") != len(value["rows"])
+        or value.get("settlement_id") != _sha256_json(body)
+    ):
+        raise ValueError("Invalid immutable phase settlement evidence")
+    binding = value.get("ledger_binding")
+    snapshot = value.get("ledger_snapshot")
+    if (
+        not isinstance(binding, dict)
+        or set(binding) != {
+            "ledger_id", "plan_sha256", "ledger_path",
+            "review_ceiling_usd", "hard_cap_usd",
+        }
+        or not isinstance(snapshot, dict)
+        or set(snapshot) != {
+            "dispatch_count", "charged_micro_usd",
+            "unresolved_reserved_micro_usd", "committed_micro_usd",
+            "status_counts", "dispatch_state_sha256",
+        }
+        or any(
+            type(snapshot[key]) is not int or snapshot[key] < 0
+            for key in (
+                "dispatch_count", "charged_micro_usd",
+                "unresolved_reserved_micro_usd", "committed_micro_usd",
+            )
+        )
+        or not isinstance(snapshot["status_counts"], dict)
+        or not _SHA256.fullmatch(str(snapshot["dispatch_state_sha256"]))
+    ):
+        raise ValueError("Invalid settlement ledger binding or cumulative state")
+    if plan is not None:
+        formal = verify_plan_api_ledger(plan, ledger_path)["contract"]
+        expected_binding = {
+            "ledger_id": formal["ledger_id"],
+            "plan_sha256": formal["plan_sha256"],
+            "ledger_path": formal["ledger_path"],
+            "review_ceiling_usd": formal["review_ceiling_usd"],
+            "hard_cap_usd": formal["hard_cap_usd"],
+        }
+        if binding != expected_binding:
+            raise ValueError("Settlement belongs to another plan or USD ledger")
+    expected_keys = {
+        "dispatch_id", "request_id", "observation_id", "canonical_edge_id",
+        "attempt", "purpose", "model", "bound_payload_sha256",
+        "ledger_payload_sha256", "reserved_micro_usd", "charged_micro_usd",
+        "status", "response_sha256", "response_id", "parsed_outcome",
+        "response_parse_status", "provider_request_id",
+    }
+    result_by_dispatch = {row["dispatch_id"]: row for row in records}
+    settlement_by_dispatch = {}
+    for row in value["rows"]:
+        if not isinstance(row, dict) or set(row) != expected_keys:
+            raise ValueError("Phase settlement row schema changed")
+        dispatch_id = row["dispatch_id"]
+        if dispatch_id in settlement_by_dispatch:
+            raise ValueError("Phase settlement repeats a dispatch")
+        settlement_by_dispatch[dispatch_id] = row
+    if set(settlement_by_dispatch) != set(result_by_dispatch):
+        raise ValueError("Settlement evidence and result dispatch sets differ")
+    for dispatch_id, result in result_by_dispatch.items():
+        row = settlement_by_dispatch[dispatch_id]
+        context = _context_for(packet, result["observation_id"])
+        bound = build_bound_payload(
+            result["request"], context["conversation"],
+            _context_responses(context),
+        )
+        ledger_payload_sha = hashlib.sha256(
+            json.dumps(
+                bound["payload"], ensure_ascii=False, sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        expected_charge = (
+            usage_micro_usd(MODEL, result["usage"], "default")
+            if row["status"] == "completed"
+            else None
+        )
+        if (
+            row["request_id"] != result["request"]["request_id"]
+            or row["observation_id"] != result["observation_id"]
+            or row["canonical_edge_id"] != result["canonical_edge_id"]
+            or row["attempt"] != result["attempt"]
+            or row["purpose"] != PURPOSE
+            or row["model"] != MODEL
+            or row["bound_payload_sha256"] != result["payload_sha256"]
+            or row["ledger_payload_sha256"] != ledger_payload_sha
+            or row["reserved_micro_usd"]
+            != request_reservation(MODEL, bound["payload"])
+            or row["status"] not in {"completed", "failed_no_charge"}
+            or (
+                row["status"] == "completed"
+                and (
+                    row["charged_micro_usd"] != expected_charge
+                    or row["response_sha256"] != result["response_sha256"]
+                    or row["response_id"] != result["response_id"]
+                    or row["provider_request_id"] != result["provider_request_id"]
+                    or (
+                        row["response_parse_status"] == "valid_preference"
+                        and (
+                            row["parsed_outcome"] != result["outcome"]
+                            or result["error"] is not None
+                        )
+                    )
+                    or (
+                        row["response_parse_status"] == "malformed_response"
+                        and (
+                            row["parsed_outcome"] is not None
+                            or result["outcome"] is not None
+                            or result["error"] != {
+                                "type": "malformed_response", "retryable": True,
+                            }
+                        )
+                    )
+                    or row["response_parse_status"]
+                    not in {"valid_preference", "malformed_response"}
+                )
+            )
+            or (
+                row["status"] == "failed_no_charge"
+                and (
+                    row["charged_micro_usd"] != 0
+                    or row["response_parse_status"] != "failed_no_charge"
+                    or row["parsed_outcome"] is not None
+                    or result["outcome"] is not None
+                    or result["response_sha256"] is not None
+                    or result["response_id"] is not None
+                    or result["usage"] != {}
+                    or not isinstance(result["error"], dict)
+                    or result["error"].get("type") != "http_error"
+                )
+            )
+        ):
+            raise ValueError("Phase settlement row no longer binds its result")
+    return value
+
+
+def import_label_results(
+    packet_path, result_path, settlement_path, output_path, *, plan=None,
+    ledger_path=None,
+):
     """Verify a complete result ledger and emit immutable binary DPO labels."""
     packet = load_label_packet(packet_path)
     records = _load_result_records(result_path, packet)
+    _load_phase_settlement(
+        settlement_path, packet_path, result_path, packet, records,
+        plan=plan, ledger_path=ledger_path,
+    )
     labels = []
     for pair in _base_pairs(packet):
         aggregate, adjudication = _resolved_edge(packet, pair, records)
@@ -677,6 +1439,8 @@ def import_label_results(packet_path, result_path, output_path):
             raise ValueError("Imported DPO label is not binary")
         labels.append({
             "edge_id": ab["edge_id"],
+            "observation_id": ab["observation_id"],
+            "canonical_edge_id": ab["canonical_edge_id"],
             "phase": packet["phase"],
             "prompt_index": ab["prompt_index"],
             "canonical_left": ab["canonical_left"],
@@ -691,13 +1455,14 @@ def import_label_results(packet_path, result_path, output_path):
     if not result_target.is_file():
         raise FileNotFoundError("Append-only label result ledger is missing")
     artifact = {
-        "schema_version": 1,
+        "schema_version": 2,
         "protocol": IMPORT_PROTOCOL,
         "packet_id": packet["packet_id"],
         "phase": packet["phase"],
         "input_sha256": {
             str(Path(packet_path)): digest(packet_path),
             str(result_target): digest(result_target),
+            str(Path(settlement_path)): digest(settlement_path),
         },
         "labels": labels,
     }

@@ -24,7 +24,7 @@ from filelock import FileLock
 from prism.io import digest
 
 from .api_dispatch import IMPORT_PROTOCOL
-from .api_labeling import canonical_edge_id
+from .api_labeling import canonical_edge_id, canonical_observation_id
 from .config import validate
 from .dpo_train import (
     DPO_STAGE_BY_RUN,
@@ -37,6 +37,7 @@ from .dpo_train import (
     instantiate_runtime_configs,
     train_bound_run,
     training_contract,
+    validate_dpo_execution_authorization,
     validate_warmup_checkpoint,
 )
 from .orchestrator import (
@@ -139,11 +140,26 @@ def _run_phase_method(run):
 
 def _load_pool(config, pool_dir):
     root = Path(pool_dir)
-    verify_science_receipt(root / "receipt.json", expected_stage="merge_candidate_pool")
+    is_continuation = (
+        config.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3"
+    )
+    if is_continuation:
+        from .continuation import verify_handoff_pool
+
+        verify_handoff_pool(root, config)
+    else:
+        verify_science_receipt(
+            root / "receipt.json", expected_stage="merge_candidate_pool",
+        )
     manifest = _read_json(root / "manifest.json")
     if (manifest.get("protocol") != POOL_PROTOCOL
             or manifest.get("model") != config["model"]
-            or not _SHA256.fullmatch(str(manifest.get("pool_sha256", "")))):
+            or not _SHA256.fullmatch(str(manifest.get("pool_sha256", "")))
+            or (
+                is_continuation
+                and manifest["pool_sha256"]
+                != config["continuation"]["source_pool_sha256"]
+            )):
         raise ValueError("Candidate pool identity changed")
     _artifact_identity(manifest, "pool_sha256")
     rows = _read_rows(root / "pool.jsonl")
@@ -175,6 +191,16 @@ def _load_pool(config, pool_dir):
 def _load_selection(config, run, selection_path, pool_sha256):
     phase, method = _run_phase_method(run)
     path = Path(selection_path)
+    receipt_stage = (
+        "warmup_manifest"
+        if phase == "pilot"
+        else "sample_main_occurrence_manifests"
+        if config.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3"
+        else "sample_main_manifests"
+    )
+    verify_science_receipt(
+        path.parent / "receipt.json", expected_stage=receipt_stage,
+    )
     value = _read_json(path)
     if value.get("pool_sha256") != pool_sha256:
         raise ValueError("Selection belongs to another candidate pool")
@@ -195,7 +221,7 @@ def _load_selection(config, run, selection_path, pool_sha256):
                 config["dpo"]["direct_baselines"]["examples"])
     if not isinstance(edges, list) or len(edges) != expected:
         raise ValueError("Selection edge count differs from the frozen run budget")
-    normalized, seen = [], set()
+    normalized = []
     for edge in edges:
         if (not isinstance(edge, list) or len(edge) != 3
                 or any(type(item) is not int for item in edge)):
@@ -204,15 +230,123 @@ def _load_selection(config, run, selection_path, pool_sha256):
         if (not 0 <= prompt < config["data"]["prompt_count"]
                 or not 0 <= left < right < config["candidate_pool"]["candidates_per_prompt"]):
             raise ValueError("Selection contains an out-of-domain edge")
-        key = tuple(edge)
-        if key in seen:
-            raise ValueError("Selection must be without replacement")
-        seen.add(key)
-        normalized.append(key)
-    if phase == "pilot" and {edge[0] for edge in normalized} != set(
-            range(config["data"]["prompt_count"])):
-        raise ValueError("Warmup selection does not cover each prompt exactly once")
-    return path, value, normalized, phase, identity
+        normalized.append(tuple(edge))
+    observation_ids = value.get("observation_ids")
+    if (
+        not isinstance(observation_ids, list)
+        or len(observation_ids) != expected
+        or len(set(observation_ids)) != expected
+        or any(not _SHA256.fullmatch(str(item)) for item in observation_ids)
+    ):
+        raise ValueError("Selection needs one unique observation_id per draw")
+    edge_indices = value.get("edge_indices")
+    candidate_count = config["candidate_pool"]["candidates_per_prompt"]
+    pairs = [
+        (left, right)
+        for left in range(candidate_count)
+        for right in range(left + 1, candidate_count)
+    ]
+    pool_edge_count = config["data"]["prompt_count"] * len(pairs)
+    if (
+        not isinstance(edge_indices, list)
+        or len(edge_indices) != expected
+        or any(type(index) is not int or not 0 <= index < pool_edge_count
+               for index in edge_indices)
+        or any(
+            normalized[offset]
+            != (
+                edge_index // len(pairs),
+                *pairs[edge_index % len(pairs)],
+            )
+            for offset, edge_index in enumerate(edge_indices)
+        )
+    ):
+        raise ValueError("Selection edge indices no longer match canonical edges")
+    selected_indices_sha256 = hashlib.sha256(b"".join(
+        index.to_bytes(8, "little", signed=True) for index in edge_indices
+    )).hexdigest()
+    if phase == "main":
+        occurrences = value.get("occurrences")
+        namespace = value.get("observation_namespace_sha256")
+        joint = _read_json(path.parent / "joint_receipt.json")
+        _artifact_identity(joint, "artifact_sha256")
+        expected_namespace = _hash_json({
+            "protocol": "graph_dpo_main_arm_observation_namespace_v1",
+            "pool_sha256": pool_sha256,
+            "joint_sha256": joint.get("joint_sha256"),
+            "method": method,
+            "selected_indices_sha256": selected_indices_sha256,
+        })
+        method_offsets = {
+            "pilot_graph": 0,
+            "han_goyal_ma_v2_global": config["budget"]["acquisition_preferences"],
+            "uniform_global": (
+                config["budget"]["acquisition_preferences"]
+                + config["budget"]["direct_preferences"]
+            ),
+        }
+        if (
+            not isinstance(occurrences, list)
+            or len(occurrences) != expected
+            or namespace != expected_namespace
+            or value.get("sampling_receipt", {}).get("selected_indices_sha256")
+            != selected_indices_sha256
+            or joint.get("pool_sha256") != pool_sha256
+            or joint.get("manifest_sha256_by_method", {}).get(method) != identity
+            or joint.get("observation_namespace_sha256_by_method", {}).get(method)
+            != namespace
+            or any(
+                not isinstance(row, dict)
+                or set(row) != {
+                    "draw_index", "occurrence_index", "observation_id",
+                    "canonical_edge_id", "edge_index", "edge",
+                }
+                for row in occurrences
+            )
+            or [row.get("draw_index") for row in occurrences]
+            != list(range(expected))
+            or [row.get("occurrence_index") for row in occurrences]
+            != [method_offsets[method] + index for index in range(expected)]
+            or [row.get("observation_id") for row in occurrences]
+            != observation_ids
+            or [tuple(row.get("edge", ())) for row in occurrences] != normalized
+            or [row.get("edge_index") for row in occurrences] != edge_indices
+            or [row.get("canonical_edge_id") for row in occurrences]
+            != [
+                canonical_edge_id(pool_sha256, edge, phase="main")
+                for edge in normalized
+            ]
+            or observation_ids != [
+                canonical_observation_id(
+                    pool_sha256, edge, phase="main",
+                    namespace_sha256=namespace, occurrence_index=index,
+                )
+                for index, edge in enumerate(normalized)
+            ]
+        ):
+            raise ValueError("Main occurrence mapping changed")
+    if phase == "pilot":
+        namespace = value.get("observation_namespace_sha256")
+        expected_namespace = _hash_json({
+            "protocol": "graph_dpo_pilot_observation_namespace_v1",
+            "pool_sha256": pool_sha256,
+            "eligibility_mask_sha256": value.get("eligibility_mask_sha256"),
+            "edge_indices": edge_indices,
+        })
+        if (
+            {edge[0] for edge in normalized}
+            != set(range(config["data"]["prompt_count"]))
+            or namespace != expected_namespace
+            or observation_ids != [
+                canonical_observation_id(
+                    pool_sha256, edge, phase="pilot",
+                    namespace_sha256=namespace, occurrence_index=index,
+                )
+                for index, edge in enumerate(normalized)
+            ]
+        ):
+            raise ValueError("Warmup selection identity or coverage changed")
+    return path, value, normalized, observation_ids, phase, identity
 
 
 def _load_labels(label_path, *, phase, pool_sha256):
@@ -223,11 +357,11 @@ def _load_labels(label_path, *, phase, pool_sha256):
         "input_sha256", "labels", "artifact_id",
     }
     sources = value.get("input_sha256")
-    if (set(value) != expected_keys or value.get("schema_version") != 1
+    if (set(value) != expected_keys or value.get("schema_version") != 2
             or value.get("protocol") != IMPORT_PROTOCOL
             or value.get("phase") != phase
             or not _SHA256.fullmatch(str(value.get("packet_id", "")))
-            or not isinstance(sources, dict) or len(sources) != 2
+            or not isinstance(sources, dict) or len(sources) != 3
             or any(not isinstance(filename, str) or not filename
                    or not _SHA256.fullmatch(str(sha))
                    for filename, sha in sources.items())):
@@ -236,20 +370,25 @@ def _load_labels(label_path, *, phase, pool_sha256):
     labels = value.get("labels")
     if not isinstance(labels, list) or not labels:
         raise ValueError("Imported label artifact is empty")
-    by_edge = {}
+    by_observation = {}
     for row in labels:
         required = {
-            "edge_id", "phase", "prompt_index", "canonical_left",
+            "edge_id", "observation_id", "canonical_edge_id", "phase",
+            "prompt_index", "canonical_left",
             "canonical_right", "canonical_left_label", "base_request_ids",
             "adjudication_request_id",
         }
         if not isinstance(row, dict) or set(row) != required:
             raise ValueError("Imported label row keys changed")
         edge = (row["prompt_index"], row["canonical_left"], row["canonical_right"])
-        expected_id = canonical_edge_id(pool_sha256, edge, phase=phase)
+        expected_canonical_id = canonical_edge_id(pool_sha256, edge, phase=phase)
         base_ids = row["base_request_ids"]
         adjudication_id = row["adjudication_request_id"]
-        if (row["edge_id"] != expected_id or row["phase"] != phase
+        observation_id = row["observation_id"]
+        if (row["edge_id"] != observation_id
+                or not _SHA256.fullmatch(str(observation_id))
+                or row["canonical_edge_id"] != expected_canonical_id
+                or row["phase"] != phase
                 or type(row["canonical_left_label"]) is not int
                 or row["canonical_left_label"] not in (0, 1)
                 or not isinstance(base_ids, dict) or set(base_ids) != {"AB", "BA"}
@@ -257,10 +396,10 @@ def _load_labels(label_path, *, phase, pool_sha256):
                        for request_id in base_ids.values())
                 or (adjudication_id is not None
                     and not _SHA256.fullmatch(str(adjudication_id)))
-                or expected_id in by_edge):
+                or observation_id in by_observation):
             raise ValueError("Imported label identity/value changed")
-        by_edge[expected_id] = row
-    return path, value, by_edge
+        by_observation[observation_id] = row
+    return path, value, by_observation
 
 
 def materialize_dpo_dataset(config, run, *, pool_dir, selection_path,
@@ -268,9 +407,10 @@ def materialize_dpo_dataset(config, run, *, pool_dir, selection_path,
                             warmup_checkpoint_path=None):
     """Materialize one immutable conversational TRL preference dataset.
 
-    Main-label imports may contain the cross-arm union.  Only the requested
-    method's selected edges are projected, in selection order; the same edge
-    therefore has the same imported observation in every main arm.
+    Main-label imports contain method-blind occurrence records.  Only the
+    requested method's occurrences are projected, in draw order.  Repeated
+    draws of one canonical edge retain distinct observation identities and
+    may therefore carry independent labels.
     """
     config = _contract(config)
     if run not in RUNS:
@@ -294,21 +434,30 @@ def materialize_dpo_dataset(config, run, *, pool_dir, selection_path,
             }
 
         pool_root, pool, candidates = _load_pool(config, pool_dir)
-        selection_file, selection, edges, phase, selection_identity = _load_selection(
+        (
+            selection_file,
+            selection,
+            edges,
+            observation_ids,
+            phase,
+            selection_identity,
+        ) = _load_selection(
             config, run, selection_path, pool["pool_sha256"],
         )
         label_file, label_artifact, labels = _load_labels(
             label_path, phase=phase, pool_sha256=pool["pool_sha256"],
         )
         count = config["candidate_pool"]["candidates_per_prompt"]
-        rows, edge_ids = [], []
-        for prompt, left, right in edges:
-            edge_id = canonical_edge_id(
+        rows, canonical_edge_ids = [], []
+        for (prompt, left, right), observation_id in zip(edges, observation_ids):
+            canonical_id = canonical_edge_id(
                 pool["pool_sha256"], [prompt, left, right], phase=phase,
             )
-            label = labels.get(edge_id)
+            label = labels.get(observation_id)
             if label is None:
-                raise ValueError(f"Imported labels omit selected edge {edge_id}")
+                raise ValueError(
+                    f"Imported labels omit selected observation {observation_id}"
+                )
             if (label["prompt_index"], label["canonical_left"],
                     label["canonical_right"]) != (prompt, left, right):
                 raise ValueError("Imported label edge metadata changed")
@@ -325,7 +474,9 @@ def materialize_dpo_dataset(config, run, *, pool_dir, selection_path,
                 "chosen": [{"role": "assistant", "content": chosen}],
                 "rejected": [{"role": "assistant", "content": rejected}],
             })
-            edge_ids.append(edge_id)
+            if label["canonical_edge_id"] != canonical_id:
+                raise ValueError("Imported label canonical edge identity changed")
+            canonical_edge_ids.append(canonical_id)
 
         _publish_jsonl(dataset_path, rows)
         warmup_sha = None
@@ -347,7 +498,9 @@ def materialize_dpo_dataset(config, run, *, pool_dir, selection_path,
             "selection_logical_sha256": selection_identity,
             "label_ledger_sha256": digest(label_file),
             "label_artifact_id": label_artifact["artifact_id"],
-            "examples": len(rows), "edge_ids": edge_ids,
+            "examples": len(rows),
+            "observation_ids": observation_ids,
+            "canonical_edge_ids": canonical_edge_ids,
             "dataset_sha256": digest(dataset_path),
             "trl_columns": ["prompt", "chosen", "rejected"],
             "preference_format": "conversational",
@@ -499,6 +652,19 @@ def build_bound_trainer(config, run, *, dataset_dir, output_dir,
                         warmup_checkpoint_path=None, dataset_factory=None,
                         model_loader=None, tokenizer_loader=None,
                         peft_loader=None):
+    from .protocol_guard import require_continuation_execution
+
+    require_continuation_execution(
+        plan=execution_plan, config=config, operation="DPO trainer construction",
+    )
+    validate_dpo_execution_authorization(
+        config,
+        run,
+        execution_plan=execution_plan,
+        execution_authorization=execution_authorization,
+        authorization_token=authorization_token,
+        confirm_plan_sha256=confirm_plan_sha256,
+    )
     dataset, binding, contract = load_trl_dataset(
         dataset_dir, dataset_factory=dataset_factory,
     )
@@ -734,12 +900,20 @@ def execute_training_stage(plan, stage, config, authorization, *,
                            completed_receipts, materializer=None,
                            dpo_executor=None, barrier=None):
     """Materialize and execute one authorized four-rank DPO DAG stage."""
+    from .protocol_guard import require_continuation_execution
+
+    require_continuation_execution(
+        plan=plan, config=config, operation="DPO stage execution",
+    )
     admission = stage_admission(
         plan, stage, completed_receipts, execute=True,
         authorization=authorization,
         authorization_token=authorization_token,
         confirm_plan_sha256=confirm_plan_sha256,
     )
+    from .dependency_audit import verify_stage_dependency_outputs
+
+    verify_stage_dependency_outputs(plan, stage, completed_receipts)
     contract = _contract(config)
     if plan.get("config_sha256") != plan_hash_json(contract):
         raise ValueError("Training config does not match the execution plan")

@@ -23,6 +23,9 @@ from prism.graph_dpo.orchestrator import (
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs" / "experiment.graph-dpo.yaml"
+CONTINUATION_CONFIG = (
+    ROOT / "configs" / "experiment.graph-dpo-continuation-v3.yaml"
+)
 
 
 class FakeTokenizer:
@@ -415,15 +418,16 @@ def test_generation_ifeval_judge_and_aggregate_are_offline_and_hash_bound(
     monkeypatch.setattr(
         evaluation, "_verify_evaluation_dependencies", lambda *_: {},
     )
-    sealed = evaluation.seal_manual_evaluation_judge_import(
-        plan, authorization, budget_path,
-        authorization_token=authorization["authorization_sha256"],
-        confirm_plan_sha256=plan["plan_sha256"],
-        completed_receipts=completed,
+    with pytest.raises(RuntimeError, match="disabled for v2"):
+        evaluation.seal_manual_evaluation_judge_import(
+            plan, authorization, budget_path,
+            authorization_token=authorization["authorization_sha256"],
+            confirm_plan_sha256=plan["plan_sha256"],
+            completed_receipts=completed,
+        )
+    imported = evaluation.import_judge_results(
+        packet_path, results, output, budget_gate=gate,
     )
-    imported = sealed["result"]
-    assert sealed["paid_api_calls_started"] is False
-    assert sealed["gate"]["requires_isolated_ledger"] is True
     assert imported["valid_judgments"] == 500 * 5 * 2
     assert all(row["win_rate"] == 1 for row in imported["comparisons"])
     offline_after_judge = evaluation.aggregate_evaluation(
@@ -613,6 +617,7 @@ def test_dependency_outputs_and_training_prompt_source_are_physically_bound(
 
 def test_evaluation_stage_wrapper_uses_one_backend_and_final_adapter(
         tmp_path, config, monkeypatch):
+    config = load_config(CONTINUATION_CONFIG)
     run_root = tmp_path / "run"
     plan = build_plan(config, run_root=str(run_root))
     completed = _completed_through(plan, "dpo_ours_continuation")

@@ -420,7 +420,20 @@ class BudgetTransport:
             raise ValueError('Authorized standard processing requires evaluation SSE execution')
         self.standard_processing=standard_processing
 
-    def for_call(self, identity):
+    def for_call(self, identity, *, idempotency_key=None):
+        if (
+            idempotency_key is not None
+            and (
+                not isinstance(idempotency_key, str)
+                or not idempotency_key
+                or len(idempotency_key) > 255
+                or any(
+                    ord(character) < 33 or ord(character) > 126
+                    for character in idempotency_key
+                )
+            )
+        ):
+            raise ValueError("Invalid wire idempotency key")
         parent = self
         class Bound:
             receipt = None
@@ -440,6 +453,8 @@ class BudgetTransport:
                             raise
                         time.sleep(.25)
                 self.receipt = {"dispatch_id": identity, "replayed_response": prior is not None, "price_date": PRICE_DATE}
+                if idempotency_key is not None:
+                    self.receipt["wire_idempotency_key"] = idempotency_key
                 evidence=parent.budget.request_transport(identity,model,payload)
                 if evidence:self.receipt['request_transport']=evidence
                 if prior:
@@ -471,7 +486,15 @@ class BudgetTransport:
                     parent.budget.request_transport(identity,model,payload,record=evidence)
                     self.receipt['request_transport']=evidence
                 try:
-                    data, request_id = parent.transport(url,wire_payload,key,timeout)
+                    if idempotency_key is None:
+                        data, request_id = parent.transport(
+                            url, wire_payload, key, timeout,
+                        )
+                    else:
+                        data, request_id = parent.transport(
+                            url, wire_payload, key, timeout,
+                            headers={"Idempotency-Key": idempotency_key},
+                        )
                 except FlexCapacityUnavailable as exc:
                     data={'kind':'prism_received_flex_capacity','status':200,'headers':{},'wire_service_tier':wire_payload.get('service_tier'),
                           'body_base64':base64.b64encode(exc.encoded).decode('ascii'),'body_complete':True}

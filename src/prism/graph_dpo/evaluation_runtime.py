@@ -210,15 +210,21 @@ def evaluation_contract(config):
 
 def evaluation_dag(config):
     """Describe the offline evaluation stages; paid dispatch is absent."""
+    experiment = _contract(config)
     contract = evaluation_contract(config)
     training = {
         "pilot_graph": "dpo_ours_continuation",
         "han_goyal_ma_v2_global": "dpo_willma_direct",
         "uniform_global": "dpo_uniform_direct",
     }
+    prompt_dependency = (
+        "candidate_pool_handoff_import"
+        if experiment.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3"
+        else "prompt_pool_prepare"
+    )
     stages = [{
         "name": "evaluation_prompt_prepare",
-        "depends_on": ["prompt_pool_prepare"],
+        "depends_on": [prompt_dependency],
         "runnable": True, "paid": False,
     }]
     merges = []
@@ -282,6 +288,27 @@ def _training_prompt_paths(training_prompts):
     return prompts, manifest, receipt
 
 
+def _handoff_training_prompt_paths(training_prompts, config):
+    """Load v3 prompts through the new-run handoff receipt, never an old receipt."""
+    supplied = Path(training_prompts).resolve()
+    prompts = supplied / "prompts.jsonl" if supplied.is_dir() else supplied
+    prompt_root = prompts.parent
+    manifest = prompt_root / "manifest.json"
+    forbidden = prompt_root / "receipt.json"
+    if not prompts.is_file() or not manifest.is_file():
+        raise ValueError("Continuation training prompts need prompts and manifest")
+    if forbidden.exists():
+        raise ValueError("Continuation training prompts contain an archived receipt")
+    run_root = prompt_root.parent.parent
+    candidate_pool = run_root / "candidate_pool"
+    from .continuation import verify_handoff_pool
+
+    verify_handoff_pool(candidate_pool, config)
+    if digest(prompts) != _read_json(manifest).get("prompts_jsonl_sha256"):
+        raise ValueError("Training prompt manifest no longer binds prompts.jsonl")
+    return prompts, manifest, candidate_pool / "receipt.json"
+
+
 def _evaluation_prompt_paths(prompt_dir):
     root = Path(prompt_dir).resolve()
     prompts, manifest, receipt = (
@@ -310,9 +337,14 @@ def prepare_evaluation_prompts(config, source_manifest, training_prompts,
     if receipt_path.is_file():
         _, _, _, value, _ = _evaluation_prompt_paths(output)
         return value
-    training_path, training_manifest, training_receipt = _training_prompt_paths(
-        training_prompts,
-    )
+    if contract.get("protocol") == "hh_fixed_pool_graph_dpo_continuation_v3":
+        training_path, training_manifest, training_receipt = (
+            _handoff_training_prompt_paths(training_prompts, contract)
+        )
+    else:
+        training_path, training_manifest, training_receipt = _training_prompt_paths(
+            training_prompts,
+        )
     training_rows = _read_rows(training_path)
     training_ids = {row.get("id") for row in training_rows}
     if (len(training_rows) != contract["data"]["prompt_count"]
@@ -1942,17 +1974,37 @@ def _verify_evaluation_dependencies(plan, stage, completed_receipts):
 
 
 def _verify_training_prompt_provenance(plan, completed_receipts,
-                                       source_manifest):
+                                       source_manifest, config=None):
     """Bind held-out selection to the exact same-plan training prompt pool."""
+    continuation_v3 = (
+        plan.get("experiment_protocol")
+        == "hh_fixed_pool_graph_dpo_continuation_v3"
+    )
+    dependency_stage = (
+        "candidate_pool_handoff_import" if continuation_v3
+        else "prompt_pool_prepare"
+    )
     dependency = _verify_dependency_outputs(
-        plan, "prompt_pool_prepare", completed_receipts,
+        plan, dependency_stage, completed_receipts,
     )
     root = Path(plan["run_root"]).resolve()
     prompt_root = root / "data" / "prompts"
-    prompts, manifest_path, receipt_path = _training_prompt_paths(prompt_root)
+    if continuation_v3:
+        if config is None:
+            raise ValueError("Continuation prompt provenance requires the v3 config")
+        contract = _contract(config)
+        if (_hash_json(contract) != plan.get("config_sha256")
+                or contract.get("protocol")
+                   != "hh_fixed_pool_graph_dpo_continuation_v3"):
+            raise ValueError("Continuation prompt config does not match the plan")
+        prompts, manifest_path, receipt_path = _handoff_training_prompt_paths(
+            prompt_root, contract,
+        )
+    else:
+        prompts, manifest_path, receipt_path = _training_prompt_paths(prompt_root)
     expected_outputs = {str(receipt_path): digest(receipt_path)}
     if dependency["receipt"].get("output_sha256") != expected_outputs:
-        raise ValueError("Prompt-pool DAG does not bind its internal receipt")
+        raise ValueError("Training-prompt DAG does not bind its internal receipt")
     manifest = _read_json(manifest_path)
     if manifest.get("source_manifest_sha256") != digest(source_manifest):
         raise ValueError(
@@ -2068,8 +2120,12 @@ def execute_evaluation_stage(plan, stage, config, profile, authorization, *,
                              scorer=None):
     """Execute one offline evaluation DAG stage; never dispatch a Judge."""
     from .orchestrator import stage_admission
+    from .protocol_guard import require_continuation_execution
     from .science_runtime import _publish_dag_receipt
 
+    require_continuation_execution(
+        plan=plan, config=config, operation="evaluation stage execution",
+    )
     admission = stage_admission(
         plan, stage, completed_receipts, execute=True,
         authorization=authorization,
@@ -2102,7 +2158,7 @@ def execute_evaluation_stage(plan, stage, config, profile, authorization, *,
 
     if stage == "evaluation_prompt_prepare":
         prompt_inputs = _verify_training_prompt_provenance(
-            plan, completed_receipts, source_manifest,
+            plan, completed_receipts, source_manifest, contract,
         )
         value = prepare_evaluation_prompts(
             contract, source_manifest, root / "data" / "prompts", prompt_dir,
@@ -2112,7 +2168,8 @@ def execute_evaluation_stage(plan, stage, config, profile, authorization, *,
             plan, stage, completed_receipts,
             inputs=[
                 source_manifest, prompt_inputs["dag_receipt"],
-                prompt_inputs["internal_receipt"],
+                prompt_inputs["internal_receipt"], prompt_inputs["prompts"],
+                prompt_inputs["manifest"],
             ],
             outputs=[internal],
         )
@@ -2263,8 +2320,12 @@ def seal_manual_evaluation_judge_import(
         validate_execution_authorization,
         validate_stage_receipt,
     )
+    from .protocol_guard import require_continuation_execution
     from .science_runtime import _publish_dag_receipt
 
+    require_continuation_execution(
+        plan=plan, operation="evaluation Judge import",
+    )
     stage = "evaluation_judge_import"
     admission = stage_admission(plan, stage, completed_receipts, execute=False)
     if stage in completed_receipts:

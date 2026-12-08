@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import sqlite3
 from threading import Lock
 import time
 
@@ -11,11 +13,18 @@ from prism.graph_dpo.api_dispatch import (
     import_label_results,
     label_status,
     load_label_packet,
+    seal_phase_settlement,
 )
+from prism.graph_dpo.api_labeling import canonical_observation_id
 from prism.graph_dpo.api_runner import API_KEY_ENV
+from prism.graph_dpo.config import load_config
+from prism.graph_dpo.orchestrator import build_plan
 
 
 POOL_SHA = "b" * 64
+NAMESPACE_SHA = "c" * 64
+ROOT = Path(__file__).resolve().parents[1]
+CONTINUATION_CONFIG = ROOT / "configs" / "experiment.graph-dpo-continuation-v3.yaml"
 
 
 def prompt_records():
@@ -47,13 +56,19 @@ class FakeTransport:
     def __init__(self, outcomes):
         self.outcomes = list(outcomes)
         self.calls = []
+        self.headers = []
 
-    def __call__(self, url, payload, key, timeout):
+    def __call__(self, url, payload, key, timeout, *, headers=None):
         assert url == "https://api.openai.com/v1/responses"
         assert key == "unit-test-secret"
         assert timeout == 180
+        assert headers == {
+            "Idempotency-Key": headers["Idempotency-Key"],
+        }
+        assert len(headers["Idempotency-Key"]) == 64
         number = len(self.calls)
         self.calls.append(payload)
+        self.headers.append(headers)
         return completed_response(self.outcomes[number], number), f"req-{number}"
 
 
@@ -69,7 +84,8 @@ class ConcurrentTransport:
         self.active = 0
         self.max_active = 0
 
-    def __call__(self, url, payload, key, timeout):
+    def __call__(self, url, payload, key, timeout, *, headers=None):
+        assert headers and len(headers["Idempotency-Key"]) == 64
         with self.lock:
             number = self.calls
             self.calls += 1
@@ -89,9 +105,19 @@ def make_packet(tmp_path, phase="main"):
     path = tmp_path / f"{phase}.packet.json"
     packet = export_label_packet(
         path, pool_sha256=POOL_SHA, phase=phase, edges=[[0, 0, 1]],
+        observation_ids=[canonical_observation_id(
+            POOL_SHA, [0, 0, 1], phase=phase,
+            namespace_sha256=NAMESPACE_SHA, occurrence_index=0,
+        )],
         prompt_records=prompt_records(),
     )
     return path, packet
+
+
+def import_with_settlement(packet, results, ledger, output):
+    settlement = output.with_name(output.stem + ".settlement.json")
+    seal_phase_settlement(packet, results, ledger, settlement)
+    return import_label_results(packet, results, settlement, output)
 
 
 def test_export_is_immutable_namespaced_and_dry_run_never_reads_key(tmp_path):
@@ -101,6 +127,7 @@ def test_export_is_immutable_namespaced_and_dry_run_never_reads_key(tmp_path):
     assert main["requests"][0]["request"]["request_id"] != pilot["requests"][0]["request"]["request_id"]
     assert export_label_packet(
         main_path, pool_sha256=POOL_SHA, phase="main", edges=[[0, 0, 1]],
+        observation_ids=[main["contexts"][0]["observation_id"]],
         prompt_records=prompt_records(),
     ) == main
     plan = dispatch_label_packet(
@@ -115,6 +142,163 @@ def test_export_is_immutable_namespaced_and_dry_run_never_reads_key(tmp_path):
     status = label_status(main_path, tmp_path / "unused.jsonl")
     assert status["pending_edges"] == 1
     assert status["ledger_present"] is False
+
+
+def test_formal_dispatch_is_plan_bound_and_uses_one_shared_ledger(
+        tmp_path, monkeypatch):
+    run_root = (tmp_path / "run").resolve()
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=str(run_root))
+    ledger_contract = api_dispatch.initialize_plan_api_ledger(plan)
+    packet_path = run_root / "labels" / "pilot" / "packet.json"
+    packet_path.parent.mkdir(parents=True)
+    packet_path.write_text("{}", encoding="utf-8")
+    packet = {
+        "phase": "pilot", "packet_id": "a" * 64,
+        "contexts": [{} for _ in range(1024)],
+    }
+    monkeypatch.setattr(api_dispatch, "load_label_packet", lambda _: packet)
+    import prism.graph_dpo.dependency_audit as dependency_audit
+    monkeypatch.setattr(
+        dependency_audit, "verify_stage_dependency_outputs",
+        lambda *args, **kwargs: {},
+    )
+    authorization = api_dispatch.make_plan_api_authorization(
+        plan, "pilot", {},
+        authority_note="Explicit unit-test paid API authority",
+        nonce="formal-api-unit-test-0001",
+    )
+    captured = {}
+
+    def fake_dispatch(packet_file, ledger, results, **kwargs):
+        captured.update(
+            packet=Path(packet_file), ledger=Path(ledger),
+            results=Path(results), kwargs=kwargs,
+        )
+        return {"packet_id": packet["packet_id"], "network_calls_started": False}
+
+    monkeypatch.setattr(api_dispatch, "dispatch_label_packet", fake_dispatch)
+    result = api_dispatch.dispatch_plan_label_phase(
+        plan, "pilot", {}, execute=True,
+        api_authorization=authorization,
+        authorization_token=authorization["authorization_sha256"],
+    )
+    assert captured["packet"] == packet_path
+    assert captured["ledger"] == run_root / "labels" / "api_budget.sqlite"
+    assert ledger_contract["contract"]["ledger_id"]
+    assert captured["results"] == run_root / "labels" / "pilot" / "results.jsonl"
+    assert result["formal_plan_bound"] is True
+
+    mutated = dict(authorization)
+    mutated["shared_ledger_path"] = str(tmp_path / "fresh-budget.sqlite")
+    mutated["authorization_sha256"] = api_dispatch._sha256_json({
+        key: value for key, value in mutated.items()
+        if key != "authorization_sha256"
+    })
+    with pytest.raises(PermissionError, match="authorization"):
+        api_dispatch.dispatch_plan_label_phase(
+            plan, "pilot", {}, execute=True,
+            api_authorization=mutated,
+            authorization_token=mutated["authorization_sha256"],
+        )
+
+
+@pytest.mark.parametrize("missing", ["ledger", "sidecar"])
+def test_formal_ledger_pair_cannot_be_recreated_after_packet(
+        tmp_path, missing):
+    run_root = (tmp_path / "run").resolve()
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=str(run_root))
+    initialized = api_dispatch.initialize_plan_api_ledger(plan)
+    packet = run_root / "labels" / "pilot" / "packet.json"
+    packet.parent.mkdir(parents=True, exist_ok=True)
+    packet.write_text("{}", encoding="utf-8")
+    target = (
+        Path(initialized["contract"]["ledger_path"])
+        if missing == "ledger"
+        else Path(initialized["contract"]["sidecar_path"])
+    )
+    target.unlink()
+    with pytest.raises(RuntimeError, match="missing|incomplete"):
+        api_dispatch.initialize_plan_api_ledger(plan)
+    with pytest.raises(RuntimeError, match="missing"):
+        api_dispatch.dispatch_plan_label_phase(
+            plan, "pilot", {}, execute=True, environ=NoCredentialRead(),
+        )
+
+
+def test_blank_replacement_db_cannot_reuse_formal_sidecar(tmp_path):
+    run_root = (tmp_path / "run").resolve()
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=str(run_root))
+    initialized = api_dispatch.initialize_plan_api_ledger(plan)
+    ledger = Path(initialized["contract"]["ledger_path"])
+    ledger.unlink()
+    api_dispatch.create_budget(ledger)
+    with pytest.raises(ValueError, match="DB identity"):
+        api_dispatch.verify_plan_api_ledger(plan)
+
+
+def test_pilot_settlement_remains_in_same_cumulative_ledger_for_main(tmp_path):
+    run_root = (tmp_path / "run").resolve()
+    plan = build_plan(load_config(CONTINUATION_CONFIG), run_root=str(run_root))
+    initialized = api_dispatch.initialize_plan_api_ledger(plan)
+    ledger = Path(initialized["contract"]["ledger_path"])
+    records = prompt_records()
+
+    pilot_packet_path = run_root / "labels" / "pilot" / "packet.json"
+    pilot = export_label_packet(
+        pilot_packet_path, pool_sha256=POOL_SHA, phase="pilot",
+        edges=[[0, 0, 1]], prompt_records=records,
+        observation_ids=[canonical_observation_id(
+            POOL_SHA, [0, 0, 1], phase="pilot",
+            namespace_sha256="8" * 64, occurrence_index=0,
+        )],
+    )
+    pilot_results = run_root / "labels" / "pilot" / "results.jsonl"
+    dispatch_label_packet(
+        pilot_packet_path, ledger, pilot_results, execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "B"]),
+        expected_packet_id=pilot["packet_id"],
+    )
+    pilot_settlement = seal_phase_settlement(
+        pilot_packet_path, pilot_results, ledger,
+        run_root / "labels" / "pilot" / "settlement.json", plan=plan,
+    )
+    assert pilot_settlement["ledger_snapshot"]["dispatch_count"] == 2
+    api_dispatch.verify_pilot_settlement_in_shared_ledger(plan)
+
+    main_packet_path = run_root / "labels" / "main" / "packet.json"
+    main = export_label_packet(
+        main_packet_path, pool_sha256=POOL_SHA, phase="main",
+        edges=[[0, 0, 1]], prompt_records=records,
+        observation_ids=[canonical_observation_id(
+            POOL_SHA, [0, 0, 1], phase="main",
+            namespace_sha256="9" * 64, occurrence_index=0,
+        )],
+    )
+    dispatch_label_packet(
+        main_packet_path, ledger,
+        run_root / "labels" / "main" / "results.jsonl", execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "B"]),
+        expected_packet_id=main["packet_id"],
+    )
+    api_dispatch.verify_pilot_settlement_in_shared_ledger(plan)
+    assert api_dispatch._ledger_snapshot(ledger)["dispatch_count"] == 4
+    with sqlite3.connect(ledger) as db:
+        pilot_dispatch_id = db.execute(
+            "SELECT id FROM dispatch WHERE id LIKE 'graph-label/pilot/%' "
+            "ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+        db.execute("DELETE FROM dispatch WHERE id=?", (pilot_dispatch_id,))
+    # The DB still carries the same formal ledger identity, but missing pilot
+    # spending evidence blocks main/resume before any credential can be read.
+    api_dispatch.verify_plan_api_ledger(plan)
+    with pytest.raises(ValueError, match="disappeared"):
+        api_dispatch.verify_pilot_settlement_in_shared_ledger(plan)
+    with pytest.raises(ValueError, match="disappeared"):
+        api_dispatch.dispatch_plan_label_phase(
+            plan, "main", {}, execute=True, environ=NoCredentialRead(),
+        )
 
 
 def test_dispatch_import_and_full_rerun_are_append_only_and_idempotent(tmp_path):
@@ -144,10 +328,14 @@ def test_dispatch_import_and_full_rerun_are_append_only_and_idempotent(tmp_path)
     usage = status["budget"]["usage"]["graph_training_labels"]
     assert usage["unresolved_reservations_usd"] == 0
 
-    imported = import_label_results(packet_path, results, tmp_path / "labels.json")
+    imported = import_with_settlement(
+        packet_path, results, ledger, tmp_path / "labels.json"
+    )
     assert imported["packet_id"] == packet["packet_id"]
     assert imported["labels"] == [{
         "edge_id": packet["contexts"][0]["edge_id"],
+        "observation_id": packet["contexts"][0]["observation_id"],
+        "canonical_edge_id": packet["contexts"][0]["canonical_edge_id"],
         "phase": "main",
         "prompt_index": 0,
         "canonical_left": 0,
@@ -159,6 +347,119 @@ def test_dispatch_import_and_full_rerun_are_append_only_and_idempotent(tmp_path)
         },
         "adjudication_request_id": None,
     }]
+
+
+def test_import_rejects_rehashed_but_forged_settlement_row(tmp_path):
+    packet_path, packet = make_packet(tmp_path)
+    results = tmp_path / "results.jsonl"
+    ledger = tmp_path / "budget.sqlite"
+    dispatch_label_packet(
+        packet_path, ledger, results, execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "B"]),
+        expected_packet_id=packet["packet_id"],
+    )
+    settlement_path = tmp_path / "settlement.json"
+    settlement = seal_phase_settlement(
+        packet_path, results, ledger, settlement_path,
+    )
+    settlement["rows"][0]["charged_micro_usd"] += 1
+    settlement["settlement_id"] = api_dispatch._sha256_json({
+        key: value for key, value in settlement.items()
+        if key != "settlement_id"
+    })
+    settlement_path.write_text(json.dumps(settlement), encoding="utf-8")
+    with pytest.raises(ValueError, match="no longer binds"):
+        import_label_results(
+            packet_path, results, settlement_path, tmp_path / "labels.json",
+        )
+
+
+def test_incomplete_phase_cannot_publish_immutable_settlement(tmp_path):
+    packet_path, packet = make_packet(tmp_path)
+    results = tmp_path / "results.jsonl"
+    ledger = tmp_path / "budget.sqlite"
+
+    class StopsAfterOne:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, url, payload, key, timeout, *, headers=None):
+            assert headers and len(headers["Idempotency-Key"]) == 64
+            if self.calls:
+                raise ConnectionError("simulated uncertain transport")
+            self.calls += 1
+            return completed_response("A", 0), "first-request"
+
+    with pytest.raises(RuntimeError, match="billing-uncertain"):
+        dispatch_label_packet(
+            packet_path, ledger, results, execute=True,
+            environ={API_KEY_ENV: "unit-test-secret"}, transport=StopsAfterOne(),
+            expected_packet_id=packet["packet_id"],
+        )
+    settlement = tmp_path / "settlement.json"
+    with pytest.raises(api_dispatch.IncompleteLabelResults):
+        seal_phase_settlement(packet_path, results, ledger, settlement)
+    assert not settlement.exists()
+
+
+def test_settlement_reparses_db_response_and_rejects_outcome_flip(tmp_path):
+    packet_path, packet = make_packet(tmp_path)
+    results = tmp_path / "results.jsonl"
+    ledger = tmp_path / "budget.sqlite"
+    dispatch_label_packet(
+        packet_path, ledger, results, execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "B"]),
+        expected_packet_id=packet["packet_id"],
+    )
+    rows = [json.loads(line) for line in results.read_text(
+        encoding="utf-8"
+    ).splitlines()]
+    rows[0]["outcome"], rows[1]["outcome"] = "B", "A"
+    results.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    before_resume = results.read_bytes()
+    resume_transport = FakeTransport([])
+    with pytest.raises(ValueError, match="differs from provider response"):
+        dispatch_label_packet(
+            packet_path, ledger, results, execute=True,
+            environ={API_KEY_ENV: "unit-test-secret"},
+            transport=resume_transport,
+            expected_packet_id=packet["packet_id"],
+        )
+    assert resume_transport.calls == []
+    assert results.read_bytes() == before_resume
+    settlement = tmp_path / "settlement.json"
+    with pytest.raises(ValueError, match="differs from provider response"):
+        seal_phase_settlement(packet_path, results, ledger, settlement)
+    assert not settlement.exists()
+
+
+def test_settlement_rejects_adjudication_bypass_rewrite(tmp_path):
+    packet_path, packet = make_packet(tmp_path)
+    results = tmp_path / "results.jsonl"
+    ledger = tmp_path / "budget.sqlite"
+    dispatch_label_packet(
+        packet_path, ledger, results, execute=True,
+        environ={API_KEY_ENV: "unit-test-secret"},
+        transport=FakeTransport(["A", "A", "A"]),
+        expected_packet_id=packet["packet_id"],
+    )
+    rows = [json.loads(line) for line in results.read_text(
+        encoding="utf-8"
+    ).splitlines()]
+    rows[1]["outcome"] = "B"
+    results.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    settlement = tmp_path / "settlement.json"
+    with pytest.raises(ValueError, match="unplanned request"):
+        seal_phase_settlement(packet_path, results, ledger, settlement)
+    assert not settlement.exists()
 
 
 def test_parallel_dispatch_is_bounded_and_imports_every_edge(tmp_path):
@@ -175,11 +476,16 @@ def test_parallel_dispatch_is_bounded_and_imports_every_edge(tmp_path):
     packet = export_label_packet(
         packet_path, pool_sha256=POOL_SHA, phase="main",
         edges=[[index, 0, 1] for index in range(4)], prompt_records=records,
+        observation_ids=[canonical_observation_id(
+            POOL_SHA, [index, 0, 1], phase="main",
+            namespace_sha256=NAMESPACE_SHA, occurrence_index=index,
+        ) for index in range(4)],
     )
     transport = ConcurrentTransport()
     result_path = tmp_path / "parallel.results.jsonl"
+    ledger_path = tmp_path / "parallel.sqlite"
     summary = dispatch_label_packet(
-        packet_path, tmp_path / "parallel.sqlite", result_path,
+        packet_path, ledger_path, result_path,
         execute=True, expected_packet_id=packet["packet_id"],
         environ={API_KEY_ENV: "unit-test-secret"}, transport=transport,
         workers=4,
@@ -188,10 +494,13 @@ def test_parallel_dispatch_is_bounded_and_imports_every_edge(tmp_path):
     assert transport.calls == 8
     assert transport.max_active >= 2
     assert len(result_path.read_text(encoding="utf-8").splitlines()) == 8
-    imported = import_label_results(
-        packet_path, result_path, tmp_path / "parallel.labels.json",
+    imported = import_with_settlement(
+        packet_path, result_path, ledger_path, tmp_path / "parallel.labels.json",
     )
-    assert [row["prompt_index"] for row in imported["labels"]] == list(range(4))
+    assert {row["prompt_index"] for row in imported["labels"]} == set(range(4))
+    assert [row["observation_id"] for row in imported["labels"]] == [
+        row["observation_id"] for row in packet["contexts"]
+    ]
     assert {row["canonical_left_label"] for row in imported["labels"]} == {1}
 
 
@@ -199,12 +508,16 @@ def test_conflict_dispatches_one_evidence_bound_strict_adjudication(tmp_path):
     packet_path, packet = make_packet(tmp_path)
     results = tmp_path / "results.jsonl"
     transport = FakeTransport(["A", "A", "A"])
+    ledger = tmp_path / "budget.sqlite"
     dispatch_label_packet(
-        packet_path, tmp_path / "budget.sqlite", results, execute=True,
+        packet_path, ledger, results, execute=True,
         environ={API_KEY_ENV: "unit-test-secret"}, transport=transport,
         expected_packet_id=packet["packet_id"],
     )
     assert len(transport.calls) == 3
+    assert transport.headers[0]["Idempotency-Key"] != transport.headers[1][
+        "Idempotency-Key"
+    ]
     records = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     strict = records[-1]
     assert strict["request"]["request_type"] == "strict_binary_adjudication"
@@ -212,7 +525,9 @@ def test_conflict_dispatches_one_evidence_bound_strict_adjudication(tmp_path):
     assert strict["request"]["evidence_sha256"]
     enum = transport.calls[-1]["text"]["format"]["schema"]["properties"]["preferred"]["enum"]
     assert enum == ["A", "B"]
-    imported = import_label_results(packet_path, results, tmp_path / "labels.json")
+    imported = import_with_settlement(
+        packet_path, results, ledger, tmp_path / "labels.json"
+    )
     expected = 1 if strict["request"]["order"] == "AB" else 0
     assert imported["labels"][0]["canonical_left_label"] == expected
     assert imported["labels"][0]["adjudication_request_id"] == strict["request"]["request_id"]
@@ -255,16 +570,22 @@ def test_completed_malformed_response_uses_a_new_budgeted_attempt(tmp_path):
     packet_path, packet = make_packet(tmp_path)
     results = tmp_path / "results.jsonl"
     transport = FakeTransport([None, "A", "B"])
+    ledger = tmp_path / "budget.sqlite"
     dispatch_label_packet(
-        packet_path, tmp_path / "budget.sqlite", results, execute=True,
+        packet_path, ledger, results, execute=True,
         environ={API_KEY_ENV: "unit-test-secret"}, transport=transport,
         expected_packet_id=packet["packet_id"],
     )
     records = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     assert len(transport.calls) == 3
+    assert transport.headers[0]["Idempotency-Key"] != transport.headers[1][
+        "Idempotency-Key"
+    ]
     assert records[0]["error"] == {"retryable": True, "type": "malformed_response"}
     assert records[0]["attempt"] == 0 and records[1]["attempt"] == 1
-    assert import_label_results(packet_path, results, tmp_path / "labels.json")["labels"][0]["canonical_left_label"] == 1
+    assert import_with_settlement(
+        packet_path, results, ledger, tmp_path / "labels.json"
+    )["labels"][0]["canonical_left_label"] == 1
 
 
 def test_packet_tampering_and_missing_environment_fail_closed(tmp_path):

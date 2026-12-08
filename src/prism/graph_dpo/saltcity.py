@@ -75,12 +75,29 @@ def validate_profile(profile):
         "sha256sum_executable", "sbatch_executable",
     ):
         _absolute_posix(profile.get(key), key)
+    continuation_paths = (
+        profile.get("continuation_source_run_dir"),
+        profile.get("continuation_source_release_dir"),
+    )
+    if any(value is not None for value in continuation_paths):
+        if any(value is None for value in continuation_paths):
+            raise ValueError("Both continuation source paths are required together")
+        _absolute_posix(continuation_paths[0], "continuation_source_run_dir")
+        _absolute_posix(continuation_paths[1], "continuation_source_release_dir")
     source = PurePosixPath(profile["source_dir"])
     if PurePosixPath(profile["authorization_path"]).is_relative_to(source):
         raise ValueError("Execution authorization must stay outside the immutable source release")
     if profile["container_source_dir"] != "/opt/prism":
         raise ValueError("The immutable source must be mounted read-only at /opt/prism")
     run_dir = PurePosixPath(profile["run_dir"])
+    if continuation_paths[0] is not None:
+        old_run = PurePosixPath(continuation_paths[0])
+        old_release = PurePosixPath(continuation_paths[1])
+        if (old_run == run_dir or old_run.is_relative_to(run_dir)
+                or run_dir.is_relative_to(old_run)
+                or old_release == source or old_release.is_relative_to(source)
+                or source.is_relative_to(old_release)):
+            raise ValueError("Continuation source paths must not overlap the new run/release")
     for key in ("plan_path", "profile_path", "authorization_path", "config_path"):
         if not PurePosixPath(profile[key]).is_relative_to(run_dir):
             raise ValueError(f"{key} must stay inside the read-write run_dir mount")
@@ -128,7 +145,8 @@ def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
                  container_torchrun, bash_executable, sha256sum_executable,
                  sbatch_executable, source_commit, source_manifest_sha256,
                  ifeval_input_sha256, ifeval_assets_manifest_sha256,
-                 expected_gpu_model):
+                 expected_gpu_model, continuation_source_run_dir=None,
+                 continuation_source_release_dir=None):
     value = {
         "protocol": PROFILE_PROTOCOL,
         "account": account, "gpu_partition": gpu_partition,
@@ -160,6 +178,9 @@ def make_profile(*, account, gpu_partition, cpu_partition, gpu_gres_base,
         "expected_gpu_model": expected_gpu_model,
         "export_policy": "NONE",
     }
+    if continuation_source_run_dir is not None:
+        value["continuation_source_run_dir"] = continuation_source_run_dir
+        value["continuation_source_release_dir"] = continuation_source_release_dir
     value["profile_sha256"] = hash_json(value)
     return validate_profile(value)
 
@@ -278,6 +299,15 @@ def _container_wrapper(spec, profile, payload):
         "--env", f"PRISM_EXPECTED_GPU_COUNT={gpu_count}",
         "--env", f"PRISM_GPU_MODEL={profile['expected_gpu_model']}",
     ]
+    if spec["stage"] == "candidate_pool_handoff_import":
+        old_run = profile.get("continuation_source_run_dir")
+        old_release = profile.get("continuation_source_release_dir")
+        if old_run is None or old_release is None:
+            raise ValueError("Candidate-pool handoff requires read-only source binds")
+        opts.extend([
+            "--bind", f"{old_run}:{old_run}:ro",
+            "--bind", f"{old_release}:{old_release}:ro",
+        ])
     if gpu_count:
         opts.append("--nv")
     # SLURM_* variables exist even with --export=NONE.  They are the only
@@ -413,6 +443,11 @@ def stage_command(plan, stage, profile, authorization, *, token,
         "submittable": not missing,
         "dry_run": True,
     }
+    if stage == "candidate_pool_handoff_import":
+        value["container"]["continuation_source_binds"] = [
+            f"{profile['continuation_source_run_dir']}:{profile['continuation_source_run_dir']}:ro",
+            f"{profile['continuation_source_release_dir']}:{profile['continuation_source_release_dir']}:ro",
+        ]
     if missing:
         value["blocked_reason"] = f"scientific runtime adapter missing for {stage}"
     value["command_sha256"] = hash_json(value)
@@ -493,6 +528,9 @@ def submit_dispatch(dispatch, plan, profile, authorization, *, token,
     caller must opt into ``--submit`` after reviewing the exact argv.
     """
     validate_plan(plan)
+    from .protocol_guard import require_continuation_execution
+
+    require_continuation_execution(plan=plan, operation="cluster submission")
     validate_profile(profile)
     expected = hash_json({key: value for key, value in dispatch.items()
                           if key != "dispatch_sha256"})
@@ -556,11 +594,21 @@ def execute_preflight(plan, config_path, profile, authorization, *, token,
                       confirm_plan_sha256):
     """Execute the one implemented stage: a CPU-only immutable preflight."""
     validate_profile(profile)
+    config = load_config(config_path)
+    from .protocol_guard import require_continuation_execution
+
+    require_continuation_execution(
+        plan=plan, config=config, operation="preflight execution",
+    )
+    stage = (
+        "preflight_new"
+        if any(spec.get("stage") == "preflight_new" for spec in plan["stages"])
+        else "preflight"
+    )
     admission = stage_admission(
-        plan, "preflight", {}, execute=True, authorization=authorization,
+        plan, stage, {}, execute=True, authorization=authorization,
         authorization_token=token, confirm_plan_sha256=confirm_plan_sha256,
     )
-    config = load_config(config_path)
     contract = {key: deepcopy(value) for key, value in config.items()
                 if not key.startswith("_")}
     if hash_json(contract) != plan["config_sha256"]:
@@ -576,7 +624,10 @@ def execute_preflight(plan, config_path, profile, authorization, *, token,
         root = Path(profile["container_source_dir"]) / root
     report_path = root / "contracts" / "preflight.json"
     report = {
-        "protocol": "graph_dpo_preflight_v1",
+        "protocol": (
+            "graph_dpo_continuation_preflight_v1"
+            if stage == "preflight_new" else "graph_dpo_preflight_v1"
+        ),
         "plan_sha256": plan["plan_sha256"],
         "config_sha256": plan["config_sha256"],
         "profile_sha256": profile["profile_sha256"],
@@ -591,7 +642,7 @@ def execute_preflight(plan, config_path, profile, authorization, *, token,
     }
     write_json(report_path, report)
     receipt = make_stage_receipt(
-        plan, "preflight", {},
+        plan, stage, {},
         input_sha256={
             profile["config_path"]: digest(profile["config_path"]),
             profile["plan_path"]: digest(profile["plan_path"]),
@@ -601,7 +652,7 @@ def execute_preflight(plan, config_path, profile, authorization, *, token,
         },
         output_sha256={str(report_path): digest(report_path)},
     )
-    receipt_path = root / "receipts" / "preflight.json"
+    receipt_path = root / "receipts" / f"{stage}.json"
     write_json(receipt_path, receipt)
     return {"admission": admission, "report": report,
             "receipt": receipt, "receipt_path": str(receipt_path)}
