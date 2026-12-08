@@ -34,9 +34,9 @@ def validate(config):
     """Validate the frozen comparison contract without authorizing execution."""
     if not isinstance(config, dict):
         raise ValueError("Graph-DPO configuration must be a mapping")
-    if (config.get("schema_version") != 1
-            or config.get("protocol") != "hh_fixed_pool_graph_dpo_v1"):
-        raise ValueError("Expected the fixed-pool graph-DPO v1 protocol")
+    if (config.get("schema_version") != 2
+            or config.get("protocol") != "hh_fixed_pool_graph_dpo_v2"):
+        raise ValueError("Expected the adaptive-vs-direct fixed-pool graph-DPO v2 protocol")
     required = (
         "execution", "model", "data", "candidate_pool", "budget", "methods",
         "uniform_design", "graph_design", "han_goyal_ma_v2", "labels", "dpo",
@@ -92,41 +92,49 @@ def validate(config):
         raise ValueError("This pilot freezes M=1024, k=6, and 15,360 edges")
 
     budget = config["budget"]
-    for key in ("total_preferences", "pilot_preferences", "acquisition_preferences"):
+    for key in ("total_preferences", "pilot_preferences", "acquisition_preferences",
+                "direct_preferences"):
         _integer(budget.get(key), f"budget.{key}")
     if budget["total_preferences"] != 9216:
         raise ValueError("This pilot freezes N=9216")
     if budget["pilot_preferences"] + budget["acquisition_preferences"] != budget["total_preferences"]:
         raise ValueError("n1+n2 must equal N")
+    if budget["direct_preferences"] != budget["total_preferences"]:
+        raise ValueError("Each direct baseline must sample exactly N preferences")
     if (budget["pilot_preferences"] != 1024
             or budget["acquisition_preferences"] != 8192
             or budget.get("pilot_edges_per_prompt") != 1):
         raise ValueError("This pilot freezes n1=1024 and n2=8192")
     if not math.isclose(budget.get("pilot_fraction", -1), 1 / 9, rel_tol=0, abs_tol=1e-15):
         raise ValueError("The pilot fraction must be n1/N=1/9")
-    if (budget.get("pilot_role") != "shared_checkpoint_only"
+    if (budget.get("pilot_role") != "adaptive_ours_warmup_only"
             or budget.get("design_ignores_pilot_data") is not True
             or budget.get("pilot_edges_returned_to_pool") is not True
-            or budget.get("phase2_sampling_replacement") is not False
-            or budget.get("phase2_same_gumbel_keys_across_methods") is not True
-            or budget.get("phase2_joint_sampling_protocol")
-               != "graph_dpo_three_arm_common_gumbel_v1"):
-        raise ValueError("n1 may create the shared pilot but must not offset either design")
+            or budget.get("main_sampling_replacement") is not False
+            or budget.get("main_same_gumbel_keys_across_methods") is not True
+            or budget.get("main_joint_sampling_protocol")
+               != "graph_dpo_mixed_size_common_gumbel_v2"):
+        raise ValueError("Only ours may use n1 as warmup; main designs remain offset-free")
 
     methods = config["methods"]
     if methods.get("names") != ["pilot_graph", "han_goyal_ma_v2_global", "uniform_global"]:
         raise ValueError("Expected exactly the three frozen acquisition methods")
-    if (methods.get("share_pilot_checkpoint") is not True
-            or methods.get("only_acquisition_distribution_differs") is not True
-            or methods.get("final_initialization") != "shared_pilot"
-            or methods.get("phase2_training_data") != "acquisition_only"
-            or methods.get("phase2_sampling_seed") != 11):
-        raise ValueError("All three arms must differ only in phase-2 acquisition")
+    if (methods.get("adaptive_method") != "pilot_graph"
+            or methods.get("direct_methods")
+               != ["han_goyal_ma_v2_global", "uniform_global"]
+            or methods.get("budget_accounting") != "equal_N_per_arm"
+            or methods.get("equal_total_preferences_per_arm") is not True
+            or methods.get("adaptive_training_path")
+               != "reference_to_n1_pilot_then_n2_continuation"
+            or methods.get("direct_training_path") != "reference_to_N_direct"
+            or methods.get("main_sampling_seed") != 11):
+        raise ValueError("Freeze one adaptive two-stage arm and two direct N-sample baselines")
 
     uniform = config["uniform_design"]
     if (uniform.get("distribution") != "global_uniform_all_edges"
             or not math.isclose(uniform.get("edge_probability", -1), 1 / expected_edges,
                                 rel_tol=0, abs_tol=1e-18)
+            or uniform.get("sample_size") != budget["direct_preferences"]
             or uniform.get("sampling") != "weighted_without_replacement_gumbel_v1"
             or uniform.get("same_gumbel_keys_as_other_methods") is not True):
         raise ValueError("Uniform must be global over all edges with shared Gumbel keys")
@@ -137,17 +145,22 @@ def validate(config):
     _integer(graph.get("max_iter"), "graph_design.max_iter")
     if (graph.get("local_solver") != "conditional_gradient_reduced_laplacian"
             or graph.get("prompt_allocation") != "sqrt_local_optimum"
-            or graph.get("pilot_offset") != "none"):
+            or graph.get("pilot_offset") != "none"
+            or graph.get("sample_size") != budget["acquisition_preferences"]):
         raise ValueError("Graph design must use local solves, square-root allocation, and no n1 offset")
 
     baseline = config["han_goyal_ma_v2"]
     if (baseline.get("implementation")
             != "appendix_f2_global_budget_adapted_to_k_candidate_pool"
+            or baseline.get("variant") != "loglinear_pca"
+            or baseline.get("proxy_checkpoint") != "reference_policy"
             or baseline.get("feature") != "last_token_hidden_state"
             or baseline.get("standardize") is not True
             or baseline.get("pca_dimension") != 128
             or baseline.get("pca_whiten") is not False
             or baseline.get("constant_feature_policy") != "drop"
+            or baseline.get("loglinear_target")
+               != "prompt_centered_reference_sequence_logp"
             or baseline.get("surrogate_ridge_alpha") != 0.001
             or baseline.get("design_ridge") != 0.001
             or baseline.get("solver") != "frank_wolfe"
@@ -155,6 +168,7 @@ def validate(config):
             or baseline.get("solver_step_rule") != "open_loop_with_monotone_backtracking"
             or baseline.get("solver_max_iter") != 1000
             or baseline.get("solver_relative_gap") != 1.0e-6
+            or baseline.get("sample_size") != budget["direct_preferences"]
             or baseline.get("sampling") != "weighted_without_replacement_gumbel_v1"):
         raise ValueError("Will-Ma must follow the disclosed v2 Appendix-F implementation")
     if baseline.get("reproducibility_status") != "appendix_f_faithful_reimplementation_with_explicit_local_choices":
@@ -178,11 +192,11 @@ def validate(config):
             or labels.get("double_tie_resolution") != "third_strict_binary_adjudication"
             or labels.get("third_adjudication_order") != "method_blind_edge_id_hash"
             or labels.get("third_adjudication_tie_allowed") is not False
-            or labels.get("pilot_and_phase2_same_edge") != "independent_phase_observations"
-            or labels.get("phase2_cross_arm_same_edge") != "shared_label"
-            or labels.get("phase2_union_deduplicate") is not True
+            or labels.get("ours_warmup_and_adaptive_same_edge") != "independent_phase_observations"
+            or labels.get("main_cross_arm_same_edge") != "shared_label"
+            or labels.get("main_union_deduplicate") is not True
             or labels.get("pilot_labeling_precedes_pilot_training") is not True
-            or labels.get("phase2_labeling_after_manifests_frozen") is not True
+            or labels.get("main_labeling_after_manifests_frozen") is not True
             or labels.get("usd_soft_stop") != 108.0
             or labels.get("usd_hard_cap") != 120.0
             or labels.get("max_attempts") != 3
@@ -190,13 +204,14 @@ def validate(config):
         raise ValueError("Use the frozen, budget-capped Luna API labeling protocol")
     dpo = config["dpo"]
     lora, batch = dpo.get("lora"), dpo.get("batch")
-    pilot, phase2 = dpo.get("pilot"), dpo.get("phase2")
-    if any(not isinstance(section, dict) for section in (lora, batch, pilot, phase2)):
-        raise ValueError("DPO requires LoRA, batch, pilot, and phase-2 sections")
+    common = dpo.get("common_schedule")
+    adaptive, direct = dpo.get("adaptive_ours"), dpo.get("direct_baselines")
+    if any(not isinstance(section, dict) for section in (lora, batch, common, adaptive, direct)):
+        raise ValueError("DPO requires LoRA, batch, common, adaptive, and direct sections")
     if (dpo.get("objective") != "standard_binary_sigmoid_dpo"
-            or dpo.get("policy_initialization") != "shared_pilot"
             or dpo.get("reference_policy") != "fixed_start_model"
-            or dpo.get("identical_optimizer_and_schedule_across_methods") is not True
+            or dpo.get("fairness")
+               != "equal_labels_example_exposures_and_optimizer_steps_per_arm"
             or dpo.get("final_adapter_save") != "explicit_no_overwrite_hashed_receipt"
             or dpo.get("beta") != graph.get("dpo_beta")
             or dpo.get("seed") != 11
@@ -217,17 +232,32 @@ def validate(config):
         raise ValueError("Use the frozen four-GPU effective batch of 64")
     if batch["num_gpus"] * batch["per_device_train_batch_size"] * batch["gradient_accumulation_steps"] != batch["effective_batch_size"]:
         raise ValueError("DPO effective batch arithmetic is inconsistent")
-    if pilot != {
-        "optimizer": "adamw", "learning_rate": 5.0e-6, "epochs": 3,
-        "scheduler": "cosine", "warmup_ratio": 0.1,
+    if common != {
+        "optimizer": "adamw", "learning_rate": 3.0e-6,
+        "epochs_per_example": 2, "scheduler": "cosine",
+        "warmup_ratio": 0.05, "total_optimizer_steps_per_arm": 288,
     }:
-        raise ValueError("Use the frozen pilot DPO schedule")
-    if phase2 != {
-        "optimizer": "adamw", "reset_optimizer": True,
-        "learning_rate": 3.0e-6, "epochs": 2,
-        "scheduler": "cosine", "warmup_ratio": 0.05,
+        raise ValueError("Use one frozen 288-step DPO schedule in every arm")
+    if adaptive != {
+        "warmup_examples": 1024, "warmup_optimizer_steps": 32,
+        "continuation_examples": 8192, "continuation_optimizer_steps": 256,
+        "reset_optimizer_at_boundary": False,
+        "reset_scheduler_at_boundary": False,
     }:
-        raise ValueError("Use the frozen phase-2 DPO schedule")
+        raise ValueError("Ours must continue the same optimizer and scheduler after warmup")
+    if direct != {"examples": 9216, "optimizer_steps": 288}:
+        raise ValueError("Each direct baseline must train from pi_0 on N examples")
+    epochs, effective = common["epochs_per_example"], batch["effective_batch_size"]
+    if (adaptive["warmup_examples"] * epochs // effective
+            != adaptive["warmup_optimizer_steps"]
+            or adaptive["continuation_examples"] * epochs // effective
+            != adaptive["continuation_optimizer_steps"]
+            or direct["examples"] * epochs // effective != direct["optimizer_steps"]
+            or adaptive["warmup_optimizer_steps"]
+               + adaptive["continuation_optimizer_steps"]
+               != common["total_optimizer_steps_per_arm"]
+            or direct["optimizer_steps"] != common["total_optimizer_steps_per_arm"]):
+        raise ValueError("DPO example exposure and optimizer-step fairness is inconsistent")
     return config
 
 

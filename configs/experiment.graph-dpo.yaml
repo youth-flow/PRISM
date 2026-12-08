@@ -1,5 +1,5 @@
-schema_version: 1
-protocol: hh_fixed_pool_graph_dpo_v1
+schema_version: 2
+protocol: hh_fixed_pool_graph_dpo_v2
 execution:
   mode: plan_only
   allow_training: false
@@ -35,26 +35,30 @@ budget:
   total_preferences: 9216
   pilot_preferences: 1024
   acquisition_preferences: 8192
+  direct_preferences: 9216
   pilot_fraction: 0.1111111111111111
   pilot_edges_per_prompt: 1
-  pilot_role: shared_checkpoint_only
+  pilot_role: adaptive_ours_warmup_only
   design_ignores_pilot_data: true
   pilot_edges_returned_to_pool: true
-  phase2_sampling_replacement: false
-  phase2_same_gumbel_keys_across_methods: true
-  phase2_joint_sampling_protocol: graph_dpo_three_arm_common_gumbel_v1
+  main_sampling_replacement: false
+  main_same_gumbel_keys_across_methods: true
+  main_joint_sampling_protocol: graph_dpo_mixed_size_common_gumbel_v2
 
 methods:
   names: [pilot_graph, han_goyal_ma_v2_global, uniform_global]
-  share_pilot_checkpoint: true
-  only_acquisition_distribution_differs: true
-  final_initialization: shared_pilot
-  phase2_training_data: acquisition_only
-  phase2_sampling_seed: 11
+  adaptive_method: pilot_graph
+  direct_methods: [han_goyal_ma_v2_global, uniform_global]
+  budget_accounting: equal_N_per_arm
+  equal_total_preferences_per_arm: true
+  adaptive_training_path: reference_to_n1_pilot_then_n2_continuation
+  direct_training_path: reference_to_N_direct
+  main_sampling_seed: 11
 
 uniform_design:
   distribution: global_uniform_all_edges
   edge_probability: 0.00006510416666666667
+  sample_size: 9216
   sampling: weighted_without_replacement_gumbel_v1
   same_gumbel_keys_as_other_methods: true
 
@@ -66,15 +70,19 @@ graph_design:
   coverage_tolerance: 1.0e-12
   prompt_allocation: sqrt_local_optimum
   pilot_offset: none
+  sample_size: 8192
 
 han_goyal_ma_v2:
   source: https://arxiv.org/abs/2606.19607v2
   implementation: appendix_f2_global_budget_adapted_to_k_candidate_pool
+  variant: loglinear_pca
+  proxy_checkpoint: reference_policy
   feature: last_token_hidden_state
   standardize: true
   pca_dimension: 128
   pca_whiten: false
   constant_feature_policy: drop
+  loglinear_target: prompt_centered_reference_sequence_logp
   surrogate_ridge_alpha: 0.001
   dpo_beta: 0.1
   design_ridge: 0.001
@@ -83,6 +91,7 @@ han_goyal_ma_v2:
   solver_step_rule: open_loop_with_monotone_backtracking
   solver_max_iter: 1000
   solver_relative_gap: 1.0e-6
+  sample_size: 9216
   sampling: weighted_without_replacement_gumbel_v1
   reproducibility_status: appendix_f_faithful_reimplementation_with_explicit_local_choices
 
@@ -104,11 +113,11 @@ labels:
   double_tie_resolution: third_strict_binary_adjudication
   third_adjudication_order: method_blind_edge_id_hash
   third_adjudication_tie_allowed: false
-  pilot_and_phase2_same_edge: independent_phase_observations
-  phase2_cross_arm_same_edge: shared_label
-  phase2_union_deduplicate: true
+  ours_warmup_and_adaptive_same_edge: independent_phase_observations
+  main_cross_arm_same_edge: shared_label
+  main_union_deduplicate: true
   pilot_labeling_precedes_pilot_training: true
-  phase2_labeling_after_manifests_frozen: true
+  main_labeling_after_manifests_frozen: true
   usd_soft_stop: 108.0
   usd_hard_cap: 120.0
   max_attempts: 3
@@ -117,9 +126,8 @@ labels:
 dpo:
   objective: standard_binary_sigmoid_dpo
   beta: 0.1
-  policy_initialization: shared_pilot
   reference_policy: fixed_start_model
-  identical_optimizer_and_schedule_across_methods: true
+  fairness: equal_labels_example_exposures_and_optimizer_steps_per_arm
   final_adapter_save: explicit_no_overwrite_hashed_receipt
   seed: 11
   precision: bfloat16
@@ -137,16 +145,20 @@ dpo:
     per_device_train_batch_size: 2
     gradient_accumulation_steps: 8
     effective_batch_size: 64
-  pilot:
+  common_schedule:
     optimizer: adamw
-    learning_rate: 5.0e-6
-    epochs: 3
-    scheduler: cosine
-    warmup_ratio: 0.1
-  phase2:
-    optimizer: adamw
-    reset_optimizer: true
     learning_rate: 3.0e-6
-    epochs: 2
+    epochs_per_example: 2
     scheduler: cosine
     warmup_ratio: 0.05
+    total_optimizer_steps_per_arm: 288
+  adaptive_ours:
+    warmup_examples: 1024
+    warmup_optimizer_steps: 32
+    continuation_examples: 8192
+    continuation_optimizer_steps: 256
+    reset_optimizer_at_boundary: false
+    reset_scheduler_at_boundary: false
+  direct_baselines:
+    examples: 9216
+    optimizer_steps: 288

@@ -4,8 +4,8 @@ import pytest
 from prism.graph_dpo.api_labeling import (
     apply_strict_adjudication,
     aggregate_ab_ba,
+    build_acquisition_label_plan,
     build_ab_ba_request_plan,
-    build_phase_label_plan,
     build_strict_adjudication_request,
 )
 
@@ -13,28 +13,35 @@ from prism.graph_dpo.api_labeling import (
 POOL_SHA = "a" * 64
 
 
-def test_phase2_reuses_labels_across_methods_but_not_from_pilot():
+def test_main_datasets_reuse_labels_across_arms_but_not_from_graph_warmup():
     pilot = np.array([[0, 0, 1], [1, 0, 2]])
     methods = {
         "pilot_graph": np.array([[0, 0, 1], [2, 1, 3]]),
         "han_goyal_ma_v2_global": np.array([[1, 0, 2], [2, 1, 3]]),
         "uniform_global": np.array([[3, 0, 1], [0, 0, 1]]),
     }
-    result = build_phase_label_plan(pilot, methods)
-    assert result["phase2_union_size"] == 4
+    result = build_acquisition_label_plan(pilot, methods)
+    assert result["main_union_size"] == 4
+    assert result["pilot_phase"] == "pilot"
+    assert result["main_phase"] == "main"
     assert result["label_observation_keys"] == 6
     assert result["maximum_base_requests"] == 12
     assert result["maximum_requests_with_adjudication"] == 18
-    assert result["phase2_references"]["pilot_graph"][0] == result["phase2_references"]["uniform_global"][1]
+    assert result["main_references"]["pilot_graph"][0] == result["main_references"]["uniform_global"][1]
+    assert result["per_method_main_sizes"] == {
+        "pilot_graph": 2,
+        "han_goyal_ma_v2_global": 2,
+        "uniform_global": 2,
+    }
 
 
 def test_request_plan_is_method_blind_idempotent_and_has_both_orders():
     edges = np.array([[2, 1, 3], [0, 0, 1]])
     plan = build_ab_ba_request_plan(
-        POOL_SHA, edges, phase="phase2", model="gpt-6-luna", prompt_version="hh_pair_v1"
+        POOL_SHA, edges, phase="main", model="gpt-6-luna", prompt_version="hh_pair_v1"
     )
     replay = build_ab_ba_request_plan(
-        POOL_SHA, edges, phase="phase2", model="gpt-6-luna", prompt_version="hh_pair_v1"
+        POOL_SHA, edges, phase="main", model="gpt-6-luna", prompt_version="hh_pair_v1"
     )
     assert plan == replay
     assert len(plan) == 4
@@ -62,7 +69,7 @@ def test_ab_ba_aggregation_maps_back_to_canonical_orientation(ab, ba, label, con
 
 def test_strict_adjudication_resolves_conflict_to_standard_binary_dpo_label():
     base = build_ab_ba_request_plan(
-        POOL_SHA, np.array([[2, 1, 3]]), phase="phase2",
+        POOL_SHA, np.array([[2, 1, 3]]), phase="main",
         model="gpt-6-luna", prompt_version="hh_pair_v1",
     )
     conflict = aggregate_ab_ba("A", "A")
@@ -81,7 +88,7 @@ def test_strict_adjudication_resolves_conflict_to_standard_binary_dpo_label():
 
 def test_adjudication_identity_binds_evidence_and_rejects_crossed_replay():
     base = build_ab_ba_request_plan(
-        POOL_SHA, np.array([[2, 1, 3]]), phase="phase2",
+        POOL_SHA, np.array([[2, 1, 3]]), phase="main",
         model="gpt-6-luna", prompt_version="hh_pair_v1",
     )
     first = build_strict_adjudication_request(base, "A", "A")
@@ -98,7 +105,7 @@ def test_adjudication_identity_binds_evidence_and_rejects_crossed_replay():
 
 def test_adjudication_is_forbidden_when_two_base_votes_already_decide():
     base = build_ab_ba_request_plan(
-        POOL_SHA, np.array([[2, 1, 3]]), phase="phase2",
+        POOL_SHA, np.array([[2, 1, 3]]), phase="main",
         model="gpt-6-luna", prompt_version="hh_pair_v1",
     )
     with pytest.raises(ValueError, match="must not be adjudicated"):

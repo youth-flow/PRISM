@@ -148,7 +148,7 @@ def build_bound_payload(request, conversation, candidate_responses):
         raise ValueError("request identity is invalid")
     if request.get("model") != MODEL or request.get("prompt_version") != PROMPT_VERSION:
         raise ValueError("request does not use the frozen model and prompt version")
-    if (request.get("phase") not in {"pilot", "phase2"}
+    if (request.get("phase") not in {"pilot", "main"}
             or not isinstance(request.get("edge_id"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", request["edge_id"])):
         raise ValueError("request phase or edge identity is invalid")
@@ -268,13 +268,13 @@ def worst_case_cost_usd(label_observation_keys, *, max_input_tokens,
     return attempts * per_attempt / 1_000_000
 
 
-def dry_run_plan(*, pilot_edges, phase2_union_edges, max_input_tokens):
+def dry_run_plan(*, pilot_edges, main_union_edges, max_input_tokens):
     """Return a no-network cost and request ceiling receipt."""
     for value, name in ((pilot_edges, "pilot_edges"),
-                        (phase2_union_edges, "phase2_union_edges")):
+                        (main_union_edges, "main_union_edges")):
         if type(value) is not int or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
-    keys = pilot_edges + phase2_union_edges
+    keys = pilot_edges + main_union_edges
     if keys < 1:
         raise ValueError("At least one label observation is required")
     maximum = worst_case_cost_usd(keys, max_input_tokens=max_input_tokens)

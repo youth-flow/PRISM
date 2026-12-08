@@ -1,10 +1,12 @@
-"""Jointly sample the three graph-DPO arms with edge-keyed Gumbel noise.
+"""Sample the adaptive and direct graph-DPO arms with edge-keyed noise.
 
 All methods are bound to one prompt-major canonical edge order.  A single
 Gumbel vector is generated over that full order and reused for every arm, so
 ``seed`` denotes the same random key for a given edge even if method supports
 differ.  The graph distribution is deliberately accepted as ``(M, C(k,2))``
 and flattened in C order only after the canonical layout has been checked.
+The adaptive graph arm takes ``n2`` edges after its warmup; the Ma and uniform
+controls each take the full ``N`` edges directly from the start policy.
 """
 
 import hashlib
@@ -15,12 +17,13 @@ import numpy as np
 from prism.weighted_sampling import PROTOCOL as GUMBEL_PROTOCOL
 
 
-PROTOCOL = "graph_dpo_three_arm_common_gumbel_v1"
+PROTOCOL = "graph_dpo_mixed_size_common_gumbel_v2"
 METHODS = (
     "pilot_graph",
     "han_goyal_ma_v2_global",
     "uniform_global",
 )
+WARMUP_PROTOCOL = "graph_dpo_per_prompt_uniform_warmup_v1"
 
 
 def _sha(array, dtype):
@@ -89,6 +92,46 @@ def _sample_with_common_keys(weights, keys, size, seed):
     }
 
 
+def sample_uniform_warmup(prompt_count, candidates_per_prompt, *, seed):
+    """Select one independent uniform edge per prompt for the graph warmup.
+
+    A domain-separated RNG stream prevents the warmup keys from accidentally
+    reusing the common acquisition keys even when both calls use seed 11.
+    The selected edges are returned to the full pool before the adaptive
+    ``n2`` draw, so no exclusion mask is produced here.
+    """
+    if type(prompt_count) is not int or prompt_count < 1:
+        raise ValueError("prompt_count must be a positive integer")
+    if type(candidates_per_prompt) is not int or candidates_per_prompt < 2:
+        raise ValueError("candidates_per_prompt must be an integer >= 2")
+    if type(seed) is not int or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    per_prompt = candidates_per_prompt * (candidates_per_prompt - 1) // 2
+    edges = _canonical_edges(prompt_count, candidates_per_prompt)
+    # SeedSequence provides deterministic domain separation without relying on
+    # process-randomized Python hashes.
+    rng = np.random.default_rng(np.random.SeedSequence([seed, 0x50524D57]))
+    keys = rng.gumbel(size=(prompt_count, per_prompt)).astype(np.float64)
+    local = np.argmax(keys, axis=1).astype(np.int64)
+    selected = np.arange(prompt_count, dtype=np.int64) * per_prompt + local
+    return {
+        "edges": edges[selected],
+        "edge_indices": selected,
+        "sampling_receipt": {
+            "protocol": WARMUP_PROTOCOL,
+            "seed": seed,
+            "size": prompt_count,
+            "prompts": prompt_count,
+            "candidates_per_prompt": candidates_per_prompt,
+            "edges_per_prompt": per_prompt,
+            "one_edge_per_prompt": True,
+            "selected_indices_sha256": _sha(selected, "<i8"),
+            "domain_separated_gumbel_keys_sha256": _sha(keys, "<f8"),
+            "returned_to_main_pool": True,
+        },
+    }
+
+
 def sample_three_arms(
     graph_weights,
     ma_edges,
@@ -97,23 +140,27 @@ def sample_three_arms(
     uniform_weights,
     *,
     candidates_per_prompt,
-    size,
+    sizes_by_method,
     seed,
 ):
-    """Select all three phase-2 manifests under one edge-keyed random draw.
+    """Select one adaptive ``n2`` and two direct ``N`` manifests jointly.
 
     Args:
         graph_weights: Ours' global distribution with shape ``(M, C(k,2))``.
         ma_edges, ma_weights: Ma-v2 edge order and flattened distribution.
         uniform_edges, uniform_weights: Uniform-control edge order/distribution.
         candidates_per_prompt: Frozen ``k`` used to construct canonical edges.
-        size: Number of distinct phase-2 comparisons selected per arm.
+        sizes_by_method: Exact per-arm sizes.  In the frozen experiment these
+            are 8192 for ``pilot_graph`` and 9216 for both direct controls.
         seed: Shared random seed; the frozen experiment uses 11.
     """
     if type(candidates_per_prompt) is not int or candidates_per_prompt < 2:
         raise ValueError("candidates_per_prompt must be an integer >= 2")
-    if type(size) is not int or size < 1:
-        raise ValueError("size must be a positive integer")
+    if (not isinstance(sizes_by_method, dict)
+            or tuple(sizes_by_method) != METHODS
+            or any(type(value) is not int or value < 1
+                   for value in sizes_by_method.values())):
+        raise ValueError("sizes_by_method must contain positive sizes in frozen method order")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
 
@@ -125,16 +172,19 @@ def sample_three_arms(
     _edge_order(ma_edges, expected_edges, "ma_edges")
     _edge_order(uniform_edges, expected_edges, "uniform_edges")
     edge_count = len(expected_edges)
-    if size > edge_count:
-        raise ValueError("size cannot exceed the canonical edge pool")
+    if any(size > edge_count for size in sizes_by_method.values()):
+        raise ValueError("an arm size cannot exceed the canonical edge pool")
 
     # C-order is prompt-major, then the lexicographic combinations order used
     # by both graph_oracle and will_ma.complete_edge_design.
     weights = {
-        METHODS[0]: _distribution(graph.reshape(-1, order="C"), edge_count, size,
+        METHODS[0]: _distribution(graph.reshape(-1, order="C"), edge_count,
+                                  sizes_by_method[METHODS[0]],
                                   "graph_weights"),
-        METHODS[1]: _distribution(ma_weights, edge_count, size, "ma_weights"),
-        METHODS[2]: _distribution(uniform_weights, edge_count, size,
+        METHODS[1]: _distribution(ma_weights, edge_count,
+                                  sizes_by_method[METHODS[1]], "ma_weights"),
+        METHODS[2]: _distribution(uniform_weights, edge_count,
+                                  sizes_by_method[METHODS[2]],
                                   "uniform_weights"),
     }
     expected_uniform = np.full(edge_count, 1 / edge_count, dtype=np.float64)
@@ -149,7 +199,7 @@ def sample_three_arms(
     arms = {}
     for method in METHODS:
         selected, receipt = _sample_with_common_keys(
-            weights[method], keys, size, seed
+            weights[method], keys, sizes_by_method[method], seed
         )
         receipt.update(
             canonical_edge_order_sha256=edge_order_sha,
@@ -167,8 +217,9 @@ def sample_three_arms(
         for method in METHODS
     }
     joint_material = "\0".join([
-        PROTOCOL, str(seed), str(size), edge_order_sha, key_sha,
-        *(f"{method}:{selection_hashes[method]}" for method in METHODS),
+        PROTOCOL, str(seed), edge_order_sha, key_sha,
+        *(f"{method}:{sizes_by_method[method]}:{selection_hashes[method]}"
+          for method in METHODS),
     ]).encode()
     return {
         "protocol": PROTOCOL,
@@ -178,7 +229,7 @@ def sample_three_arms(
             "protocol": PROTOCOL,
             "methods": list(METHODS),
             "seed": seed,
-            "size_per_arm": size,
+            "sizes_by_method": dict(sizes_by_method),
             "pool_size": edge_count,
             "canonical_edge_order": "prompt_major_lexicographic_pairs",
             "canonical_edge_order_sha256": edge_order_sha,

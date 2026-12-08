@@ -57,7 +57,7 @@ def test_payload_uses_responses_structured_output_and_strict_adjudication():
 
 def test_planned_adjudication_binds_direction_and_strict_payload_hash():
     base = build_ab_ba_request_plan(
-        "a" * 64, np.array([[0, 0, 1]]), phase="phase2", model=MODEL,
+        "a" * 64, np.array([[0, 0, 1]]), phase="main", model=MODEL,
         prompt_version=PROMPT_VERSION,
     )
     request = build_strict_adjudication_request(base, "A", "A")
@@ -88,10 +88,10 @@ def test_parser_accepts_only_one_schema_bound_output():
 
 
 def test_dry_run_maximum_for_new_protocol_fits_hard_cap():
-    # M=1024,k=6 gives 15,360 phase-2 edges; the pilot adds 1,024
+    # M=1024,k=6 gives at most 15,360 main-union edges; the pilot adds 1,024
     # phase-distinct observations.  Max input includes 2,048 prompt tokens,
     # two 512-token responses, and a conservative 512-token protocol margin.
-    result = dry_run_plan(pilot_edges=1024, phase2_union_edges=15360, max_input_tokens=3584)
+    result = dry_run_plan(pilot_edges=1024, main_union_edges=15360, max_input_tokens=3584)
     assert not result["network_calls_started"]
     assert result["label_observation_keys"] == 16384
     assert result["maximum_requests_with_adjudication"] == 49152

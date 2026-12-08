@@ -20,9 +20,9 @@ def synthetic_bt_labels(candidate_scores, edges, *, temperature=1.0, seed=11, ph
     """Label selected canonical edges with a common, order-free random stream.
 
     Reordering or subsetting ``edges`` cannot change any edge's label.  Pilot
-    and phase-2 calls must use distinct phase names; this makes a returned
-    pilot edge a new independent annotation while preserving common random
-    numbers across the two phase-2 acquisition arms.
+    and main calls must use distinct phase names; this makes a returned
+    warmup edge a new independent annotation while preserving common random
+    numbers across the main acquisition manifests.
     """
     scores = np.asarray(candidate_scores, dtype=np.float64)
     selected = np.asarray(edges, dtype=np.int64)

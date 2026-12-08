@@ -33,21 +33,22 @@ def _edges(value, name):
     return edges
 
 
-def build_phase_label_plan(pilot_edges, phase2_by_method):
-    """Keep pilot observations separate and deduplicate phase-2 across methods.
+def build_acquisition_label_plan(pilot_edges, acquisition_by_method):
+    """Separate the graph warmup and deduplicate the three main datasets.
 
-    Returning a pilot edge to the pool creates a new phase-2 annotation
-    observation.  The same phase-2 edge selected by several methods, however,
-    is judged once and referenced by every method.
+    ``pilot_edges`` belong only to the adaptive graph arm.  Returning one of
+    them to the pool and selecting it again in graph ``n2`` creates a distinct
+    main observation.  In contrast, one main edge shared by graph ``n2`` and
+    either direct ``N`` control is judged once and referenced by every arm.
     """
     pilot = _edges(pilot_edges, "pilot_edges")
-    if not isinstance(phase2_by_method, dict) or not phase2_by_method:
-        raise ValueError("phase2_by_method must be a nonempty method mapping")
+    if not isinstance(acquisition_by_method, dict) or not acquisition_by_method:
+        raise ValueError("acquisition_by_method must be a nonempty method mapping")
     methods = {}
-    for method, manifest in phase2_by_method.items():
+    for method, manifest in acquisition_by_method.items():
         if not isinstance(method, str) or not method:
             raise ValueError("method names must be nonempty strings")
-        methods[method] = _edges(manifest, f"phase2_by_method[{method}]")
+        methods[method] = _edges(manifest, f"acquisition_by_method[{method}]")
     union = np.unique(np.vstack(list(methods.values())), axis=0)
     lookup = {tuple(row): index for index, row in enumerate(union.tolist())}
 
@@ -58,10 +59,12 @@ def build_phase_label_plan(pilot_edges, phase2_by_method):
     return {
         "protocol": PROTOCOL,
         "pilot_edges": pilot,
-        "phase2_union_edges": union,
-        "phase2_union_size": len(union),
-        "phase2_references": references,
-        "per_method_phase2_sizes": {method: len(edges) for method, edges in methods.items()},
+        "pilot_phase": "pilot",
+        "main_union_edges": union,
+        "main_union_size": len(union),
+        "main_phase": "main",
+        "main_references": references,
+        "per_method_main_sizes": {method: len(edges) for method, edges in methods.items()},
         "label_observation_keys": len(pilot) + len(union),
         "maximum_base_requests": 2 * (len(pilot) + len(union)),
         "maximum_requests_with_adjudication": 3 * (len(pilot) + len(union)),
@@ -72,8 +75,8 @@ def canonical_edge_id(pool_sha256, edge, *, phase, protocol=PROTOCOL):
     """Return a stable identifier independent of method and response order."""
     if not isinstance(pool_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", pool_sha256):
         raise ValueError("pool_sha256 must be a lowercase SHA-256 hex digest")
-    if phase not in ("pilot", "phase2"):
-        raise ValueError("phase must be pilot or phase2")
+    if phase not in ("pilot", "main"):
+        raise ValueError("phase must be pilot or main")
     row = _edges(np.asarray(edge, dtype=np.int64).reshape(1, -1), "edge")[0]
     payload = f"{protocol}\0{pool_sha256}\0{phase}\0{row[0]}\0{row[1]}\0{row[2]}".encode()
     return hashlib.sha256(payload).hexdigest()

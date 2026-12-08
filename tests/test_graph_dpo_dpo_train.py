@@ -1,4 +1,3 @@
-from copy import deepcopy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,22 +6,25 @@ import pytest
 import yaml
 
 from prism.graph_dpo.dpo_train import (
-    PHASE2_METHODS,
+    DIRECT_METHODS,
+    OURS_CONTINUATION,
+    OURS_WARMUP,
     adapter_save_contract,
     artifact_tree_sha256,
-    assert_only_selection_differs,
+    assert_equal_arm_budgets,
     create_dpo_trainer,
+    direct_contract,
     dpo_recipe,
     finalize_trained_adapter,
     phase2_contract,
     pilot_contract,
     validate_trainer_bindings,
+    validate_warmup_checkpoint,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs" / "experiment.graph-dpo.yaml"
-SHA = "a" * 64
 
 
 def config():
@@ -60,13 +62,11 @@ class Peft:
 
 
 class InjectedPeft(Peft):
-    # PEFT 0.15.2 expands the all-linear shorthand during adapter injection.
     target_modules = {"q_proj", "k_proj", "v_proj", "o_proj"}
 
 
-def args_for(c, stage, output_dir):
-    values = dpo_recipe(c, stage, output_dir)["dpo_config_kwargs"]
-    return SimpleNamespace(**values)
+def args_for(c, run, output_dir):
+    return SimpleNamespace(**dpo_recipe(c, run, output_dir)["dpo_config_kwargs"])
 
 
 def dataset_binding(contract):
@@ -78,180 +78,169 @@ def dataset_binding(contract):
     }
 
 
-def test_pilot_and_phase2_recipes_freeze_lora_batch_and_optimizer_steps(tmp_path):
+def make_warmup_checkpoint(path, *, global_step=32, max_steps=288):
+    path.mkdir()
+    (path / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (path / "adapter_model.safetensors").write_bytes(b"pilot")
+    (path / "optimizer.pt").write_bytes(b"optimizer")
+    (path / "scheduler.pt").write_bytes(b"scheduler")
+    (path / "rng_state.pth").write_bytes(b"rng")
+    (path / "trainer_state.json").write_text(
+        json.dumps({"global_step": global_step, "max_steps": max_steps}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_all_arms_have_equal_labels_exposures_and_optimizer_steps(tmp_path):
     c = config()
-    pilot = dpo_recipe(c, "pilot", tmp_path / "pilot")
-    phase2 = dpo_recipe(c, "phase2", tmp_path / "phase2")
-    assert pilot["expected_examples"] == 1024
-    assert pilot["steps_per_epoch"] == 16
-    assert pilot["optimizer_steps"] == 48
-    assert phase2["expected_examples"] == 8192
-    assert phase2["steps_per_epoch"] == 128
-    assert phase2["optimizer_steps"] == 256
-    assert phase2["reset_optimizer"]
-    assert pilot["effective_batch_size"] == phase2["effective_batch_size"] == 64
-    assert pilot["lora_config_kwargs"] == phase2["lora_config_kwargs"] == {
-        "r": 16,
-        "lora_alpha": 32,
-        "lora_dropout": 0.05,
-        "target_modules": "all-linear",
-        "task_type": "CAUSAL_LM",
-        "bias": "none",
+    recipes = {
+        run: dpo_recipe(c, run, tmp_path / run)
+        for run in (OURS_WARMUP, OURS_CONTINUATION, *DIRECT_METHODS)
     }
-    assert pilot["dpo_config_kwargs"]["learning_rate"] == 5e-6
-    assert phase2["dpo_config_kwargs"]["learning_rate"] == 3e-6
-    assert pilot["dpo_config_kwargs"]["loss_type"] == "sigmoid"
-    assert pilot["dpo_config_kwargs"]["beta"] == 0.1
-    assert pilot["dpo_config_kwargs"]["max_prompt_length"] == 2048
-    assert pilot["dpo_config_kwargs"]["max_completion_length"] == 512
-    assert pilot["dpo_config_kwargs"]["max_length"] == 2560
-    assert pilot["dpo_config_kwargs"]["force_use_ref_model"] is True
-    assert pilot["dpo_config_kwargs"]["reference_free"] is False
-    assert pilot["dpo_config_kwargs"]["sync_ref_model"] is False
-    assert pilot["dpo_config_kwargs"]["bf16"]
-    assert not pilot["dpo_config_kwargs"]["fp16"]
-    assert pilot["final_adapter_save"] == adapter_save_contract(tmp_path / "pilot")
-    assert pilot["final_adapter_save"]["save_after_train_required"] is True
+    warmup, continuation = recipes[OURS_WARMUP], recipes[OURS_CONTINUATION]
+    assert (warmup["examples"], warmup["optimizer_steps"]) == (1024, 32)
+    assert (continuation["examples"], continuation["optimizer_steps"]) == (8192, 256)
+    for run in DIRECT_METHODS:
+        assert (recipes[run]["examples"], recipes[run]["optimizer_steps"]) == (9216, 288)
+    assert warmup["optimizer_step_end"] == continuation["optimizer_step_start"] == 32
+    assert continuation["optimizer_step_end"] == 288
+    for recipe in recipes.values():
+        args = recipe["dpo_config_kwargs"]
+        assert args["learning_rate"] == 3e-6
+        assert args["lr_scheduler_type"] == "cosine"
+        assert args["warmup_ratio"] == .05
+        assert args["max_steps"] == 288
+        assert args["num_train_epochs"] == 2
+        assert recipe["reset_optimizer"] is recipe["reset_scheduler"] is False
+    assert warmup["final_adapter_save"] is None
+    assert continuation["final_adapter_save"] == adapter_save_contract(tmp_path / OURS_CONTINUATION)
 
 
-def test_three_arm_contract_allows_only_method_and_selection_manifest_to_differ():
+def test_sealed_contracts_prove_equal_per_arm_budgets():
     c = config()
-    contracts = {}
-    for index, method in enumerate(PHASE2_METHODS):
-        contracts[method] = phase2_contract(
-            c,
-            method=method,
-            candidate_pool_sha256=SHA,
-            pilot_checkpoint_sha256="b" * 64,
-            phase2_manifest_sha256=f"{index + 1:064x}",
-            phase2_label_ledger_sha256="c" * 64,
-        )
-    assert assert_only_selection_differs(contracts)
-    broken = deepcopy(contracts)
-    broken["uniform_global"]["dpo"]["phase2"]["learning_rate"] = 9e-6
-    with pytest.raises(ValueError, match="outside acquisition"):
-        assert_only_selection_differs(broken)
-
-
-def test_plan_only_trainer_entry_fails_before_importing_optional_llm_dependencies():
-    with pytest.raises(PermissionError, match="plan-only"):
-        create_dpo_trainer(config(), "pilot", execution_authorized=True)
-
-
-def test_pilot_runtime_validates_reference_peft_dataset_and_contract(tmp_path):
-    c = config()
-    contract = pilot_contract(
-        c,
-        candidate_pool_sha256="1" * 64,
-        pilot_manifest_sha256="2" * 64,
-        pilot_label_ledger_sha256="3" * 64,
+    warmup = pilot_contract(
+        c, candidate_pool_sha256="1" * 64,
+        pilot_manifest_sha256="2" * 64, pilot_label_ledger_sha256="3" * 64,
     )
-    kwargs = {
-        "model": Model(),
-        "ref_model": Model(frozen=True),
-        "args": args_for(c, "pilot", tmp_path / "pilot"),
-        "peft_config": Peft(),
-        "train_dataset": list(range(1024)),
+    continuation = phase2_contract(
+        c, method="pilot_graph", candidate_pool_sha256="1" * 64,
+        pilot_checkpoint_sha256="4" * 64,
+        phase2_manifest_sha256="5" * 64, phase2_label_ledger_sha256="6" * 64,
+    )
+    direct = {
+        method: direct_contract(
+            c, method=method, candidate_pool_sha256="1" * 64,
+            direct_manifest_sha256=f"{index + 7:064x}",
+            direct_label_ledger_sha256="9" * 64,
+        )
+        for index, method in enumerate(DIRECT_METHODS)
     }
-    receipt = validate_trainer_bindings(
-        c,
-        "pilot",
-        contract=contract,
-        dataset_binding=dataset_binding(contract),
-        trainer_kwargs=kwargs,
-    )
-    assert receipt["contract_sha256"] == contract["contract_sha256"]
-    assert receipt["reference_frozen"] is True
-
-    broken = dict(kwargs)
-    broken["ref_model"] = Model(frozen=False)
-    with pytest.raises(ValueError, match="explicitly frozen"):
-        validate_trainer_bindings(
-            c, "pilot", contract=contract,
-            dataset_binding=dataset_binding(contract), trainer_kwargs=broken,
-        )
-
-    broken = dict(kwargs)
-    broken["model"] = Model(frozen=True)
-    with pytest.raises(ValueError, match="trainable parameters"):
-        validate_trainer_bindings(
-            c, "pilot", contract=contract,
-            dataset_binding=dataset_binding(contract), trainer_kwargs=broken,
-        )
-
-
-def test_phase2_continues_exact_pilot_adapter_without_peft_rewrap(tmp_path):
-    c = config()
-    pilot = tmp_path / "loaded-pilot"
-    pilot.mkdir()
-    (pilot / "adapter_config.json").write_text("{}", encoding="utf-8")
-    (pilot / "adapter_model.safetensors").write_bytes(b"pilot")
-    contract = phase2_contract(
-        c,
-        method="pilot_graph",
-        candidate_pool_sha256="1" * 64,
-        pilot_checkpoint_sha256=artifact_tree_sha256(pilot),
-        phase2_manifest_sha256="2" * 64,
-        phase2_label_ledger_sha256="3" * 64,
-    )
-    kwargs = {
-        "model": Model(peft=InjectedPeft()),
-        "ref_model": Model(frozen=True),
-        "args": args_for(c, "phase2", tmp_path / "phase2"),
-        "peft_config": None,
-        "train_dataset": list(range(8192)),
+    assert assert_equal_arm_budgets(warmup, continuation, direct) == {
+        "labels_per_arm": 9216,
+        "example_exposures_per_arm": 18432,
+        "optimizer_steps_per_arm": 288,
     }
-    validate_trainer_bindings(
-        c, "phase2", contract=contract,
-        dataset_binding=dataset_binding(contract), trainer_kwargs=kwargs,
-        pilot_checkpoint_path=pilot,
-    )
-
-    rewrapped = dict(kwargs, peft_config=Peft())
-    with pytest.raises(ValueError, match="without re-wrapping"):
-        validate_trainer_bindings(
-            c, "phase2", contract=contract,
-            dataset_binding=dataset_binding(contract), trainer_kwargs=rewrapped,
-            pilot_checkpoint_path=pilot,
-        )
-    (pilot / "adapter_model.safetensors").write_bytes(b"different")
-    with pytest.raises(ValueError, match="checkpoint tree"):
-        validate_trainer_bindings(
-            c, "phase2", contract=contract,
-            dataset_binding=dataset_binding(contract), trainer_kwargs=kwargs,
-            pilot_checkpoint_path=pilot,
+    with pytest.raises(ValueError, match="adaptive continuation"):
+        phase2_contract(
+            c, method="uniform_global", candidate_pool_sha256="1" * 64,
+            pilot_checkpoint_sha256="4" * 64,
+            phase2_manifest_sha256="5" * 64, phase2_label_ledger_sha256="6" * 64,
         )
 
 
-def test_runtime_rejects_dataset_or_dpo_drift(tmp_path):
+def test_start_policy_runs_use_new_lora_and_no_warmup_checkpoint(tmp_path):
     c = config()
-    contract = pilot_contract(
-        c,
-        candidate_pool_sha256="1" * 64,
-        pilot_manifest_sha256="2" * 64,
-        pilot_label_ledger_sha256="3" * 64,
-    )
-    kwargs = {
-        "model": Model(), "ref_model": Model(frozen=True),
-        "args": args_for(c, "pilot", tmp_path / "pilot"),
-        "peft_config": Peft(), "train_dataset": list(range(1024)),
-    }
-    bad_binding = dataset_binding(contract)
-    bad_binding["selection_manifest_sha256"] = "4" * 64
-    with pytest.raises(ValueError, match="dataset binding"):
-        validate_trainer_bindings(
-            c, "pilot", contract=contract, dataset_binding=bad_binding,
+    for run in (OURS_WARMUP, *DIRECT_METHODS):
+        recipe = dpo_recipe(c, run, tmp_path / run)
+        kwargs = {
+            "model": Model(), "ref_model": Model(frozen=True),
+            "args": args_for(c, run, tmp_path / run), "peft_config": Peft(),
+            "train_dataset": list(range(recipe["examples"])),
+        }
+        contract = (
+            pilot_contract(
+                c, candidate_pool_sha256="1" * 64,
+                pilot_manifest_sha256="2" * 64,
+                pilot_label_ledger_sha256="3" * 64,
+            ) if run == OURS_WARMUP else direct_contract(
+                c, method=run, candidate_pool_sha256="1" * 64,
+                direct_manifest_sha256="2" * 64,
+                direct_label_ledger_sha256="3" * 64,
+            )
+        )
+        receipt = validate_trainer_bindings(
+            c, run, contract=contract, dataset_binding=dataset_binding(contract),
             trainer_kwargs=kwargs,
         )
-    kwargs["args"].beta = 0.2
-    with pytest.raises(ValueError, match="argument beta"):
+        assert receipt["optimizer_step_start"] == 0
+        assert receipt["resume_from_checkpoint"] is None
+
+
+def test_start_policy_and_reference_reject_hidden_pilot_adapters(tmp_path):
+    c = config()
+    run = "han_goyal_ma_v2_global"
+    contract = direct_contract(
+        c, method=run, candidate_pool_sha256="1" * 64,
+        direct_manifest_sha256="2" * 64,
+        direct_label_ledger_sha256="3" * 64,
+    )
+    base = {
+        "model": Model(), "ref_model": Model(frozen=True),
+        "args": args_for(c, run, tmp_path / run), "peft_config": Peft(),
+        "train_dataset": list(range(9216)),
+    }
+    hidden_policy = dict(base, model=Model(peft=InjectedPeft()))
+    with pytest.raises(ValueError, match="pure pi_0"):
         validate_trainer_bindings(
-            c, "pilot", contract=contract,
-            dataset_binding=dataset_binding(contract), trainer_kwargs=kwargs,
+            c, run, contract=contract, dataset_binding=dataset_binding(contract),
+            trainer_kwargs=hidden_policy,
+        )
+    hidden_reference = dict(base, ref_model=Model(frozen=True, peft=InjectedPeft()))
+    with pytest.raises(ValueError, match="Reference model.*pure pi_0"):
+        validate_trainer_bindings(
+            c, run, contract=contract, dataset_binding=dataset_binding(contract),
+            trainer_kwargs=hidden_reference,
         )
 
 
-def test_final_adapter_is_explicitly_saved_hashed_and_never_overwritten(tmp_path):
+def test_continuation_requires_optimizer_scheduler_and_rng_state(tmp_path):
+    c = config()
+    checkpoint = make_warmup_checkpoint(tmp_path / "checkpoint-32")
+    sha = validate_warmup_checkpoint(checkpoint)
+    contract = phase2_contract(
+        c, method="pilot_graph", candidate_pool_sha256="1" * 64,
+        pilot_checkpoint_sha256=sha,
+        phase2_manifest_sha256="2" * 64, phase2_label_ledger_sha256="3" * 64,
+    )
+    kwargs = {
+        "model": Model(peft=InjectedPeft()), "ref_model": Model(frozen=True),
+        "args": args_for(c, OURS_CONTINUATION, tmp_path / "continuation"),
+        "peft_config": None, "train_dataset": list(range(8192)),
+    }
+    receipt = validate_trainer_bindings(
+        c, OURS_CONTINUATION, contract=contract,
+        dataset_binding=dataset_binding(contract), trainer_kwargs=kwargs,
+        warmup_checkpoint_path=checkpoint,
+    )
+    assert receipt["optimizer_step_start"] == 32
+    assert receipt["optimizer_step_end"] == 288
+    assert receipt["resume_from_checkpoint"] == str(checkpoint)
+    (checkpoint / "scheduler.pt").unlink()
+    with pytest.raises(ValueError, match="optimizer/scheduler"):
+        validate_trainer_bindings(
+            c, OURS_CONTINUATION, contract=contract,
+            dataset_binding=dataset_binding(contract), trainer_kwargs=kwargs,
+            warmup_checkpoint_path=checkpoint,
+        )
+
+
+def test_plan_only_entry_fails_before_optional_imports():
+    with pytest.raises(PermissionError, match="plan-only"):
+        create_dpo_trainer(config(), OURS_WARMUP, execution_authorized=True)
+
+
+def test_final_adapter_is_saved_hashed_and_never_overwritten(tmp_path):
     class Trainer:
         def save_model(self, path):
             target = Path(path)
@@ -261,13 +250,12 @@ def test_final_adapter_is_explicitly_saved_hashed_and_never_overwritten(tmp_path
     contract = adapter_save_contract(tmp_path / "run")
     receipt = finalize_trained_adapter(Trainer(), contract)
     assert receipt["tree_sha256"] == artifact_tree_sha256(contract["directory"])
-    stored = json.loads(Path(contract["receipt"]).read_text(encoding="utf-8"))
-    assert stored == receipt
+    assert json.loads(Path(contract["receipt"]).read_text(encoding="utf-8")) == receipt
     with pytest.raises(FileExistsError, match="overwrite"):
         finalize_trained_adapter(Trainer(), contract)
 
 
-@pytest.mark.parametrize("stage", ["", "final", None])
-def test_recipe_rejects_unknown_stage(stage, tmp_path):
-    with pytest.raises(ValueError, match="stage"):
-        dpo_recipe(config(), stage, tmp_path)
+@pytest.mark.parametrize("run", ["pilot", "phase2", "", None])
+def test_recipe_rejects_unknown_run(run, tmp_path):
+    with pytest.raises(ValueError, match="run"):
+        dpo_recipe(config(), run, tmp_path)

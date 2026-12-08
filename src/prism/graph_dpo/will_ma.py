@@ -1,9 +1,11 @@
-"""Faithful, explicit reimplementation of the Han--Goyal--Ma v2 proxy.
+"""Explicit log-linear/PCA implementation of the Han--Goyal--Ma v2 proxy.
 
 The paper does not publish code or fully specify preprocessing and
 Frank--Wolfe details.  This module therefore makes every otherwise-implicit
-choice explicit and deterministic.  It performs no model forward pass and
-does not read preference labels.
+choice explicit and deterministic.  For the frozen three-arm experiment its
+``features`` and ``sequence_logps`` are forward outputs of the pinned start
+policy.  This direct baseline never sees ours' warmup pilot.  The module
+performs no model forward pass and does not read preference labels.
 """
 from itertools import combinations
 
@@ -50,7 +52,7 @@ def standardize_pca(features, components=128, epsilon=1e-12):
 
 
 def fit_policy_proxy(features, sequence_logps, ridge_alpha=1e-3):
-    """Fit the paper's prompt-centered log-probability ridge proxy.
+    """Fit the prompt-centered start-policy log-probability ridge proxy.
 
     The input features are expected to have already gone through the frozen
     standardize/PCA transform.  ``ridge_alpha`` is explicit because Appendix F
