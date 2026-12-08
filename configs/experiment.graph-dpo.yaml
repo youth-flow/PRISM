@@ -1,0 +1,85 @@
+schema_version: 1
+protocol: hh_fixed_pool_graph_dpo_v1
+execution:
+  mode: plan_only
+  allow_training: false
+  allow_paid_api_calls: false
+
+model:
+  id: allenai/OLMo-2-0425-1B-SFT
+  revision: 0d85a3d037876ce6ac7d4311d994400fc66ac27f
+
+data:
+  source_id: Anthropic/hh-rlhf
+  revision: 09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa
+  split: train
+  subsets: [helpful-base, helpful-online, helpful-rejection-sampled, harmless-base]
+  prompts_per_subset: 128
+  prompt_count: 512
+  split_seed: 11
+  exclude_existing_dev_and_evaluation: true
+
+candidate_pool:
+  generated_once_from: reference_policy
+  candidates_per_prompt: 8
+  response_tokens: 512
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0
+  fixed_across_methods: true
+
+budget:
+  total_preferences: 8192
+  pilot_preferences: 1024
+  acquisition_preferences: 7168
+  pilot_fraction: 0.125
+  pilot_role: shared_checkpoint_only
+  design_ignores_pilot_data: true
+  pilot_edges_returned_to_pool: true
+  phase2_sampling_replacement: false
+
+methods:
+  names: [pilot_graph, han_goyal_ma_v2_global]
+  share_pilot_checkpoint: true
+  only_acquisition_distribution_differs: true
+  final_initialization: shared_pilot
+  phase2_training_data: acquisition_only
+
+graph_design:
+  dpo_beta: 0.1
+  local_solver: conditional_gradient_reduced_laplacian
+  max_iter: 5000
+  relative_gap: 1.0e-6
+  coverage_tolerance: 1.0e-12
+  prompt_allocation: sqrt_local_optimum
+  pilot_offset: none
+
+han_goyal_ma_v2:
+  source: https://arxiv.org/abs/2606.19607v2
+  implementation: appendix_f2_global_budget_adapted_to_k_candidate_pool
+  feature: last_token_hidden_state
+  standardize: true
+  pca_dimension: 128
+  pca_whiten: false
+  constant_feature_policy: drop
+  surrogate_ridge_alpha: 0.001
+  dpo_beta: 0.1
+  design_ridge: 0.001
+  solver: frank_wolfe
+  solver_initialization: uniform
+  solver_step_rule: open_loop_with_monotone_backtracking
+  solver_max_iter: 1000
+  solver_relative_gap: 1.0e-6
+  sampling: weighted_without_replacement_gumbel_v1
+  reproducibility_status: appendix_f_faithful_reimplementation_with_explicit_local_choices
+
+labels:
+  provider: unresolved_offline_oracle
+  paid_api: false
+  execution_blocked_until_checkpoint_is_bound: true
+
+dpo:
+  beta: 0.1
+  policy_initialization: shared_pilot
+  reference_policy: fixed_start_model
+  identical_optimizer_and_schedule_across_methods: true

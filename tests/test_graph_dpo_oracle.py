@@ -1,0 +1,69 @@
+import numpy as np
+from itertools import combinations
+
+from prism.graph_dpo.graph_oracle import (
+    allocate_prompt_mass,
+    solve_fixed_pool_graph_design,
+    solve_prompt_graph,
+)
+
+
+def test_uniform_pilot_utilities_give_uniform_complete_graph_design():
+    result = solve_prompt_graph(
+        np.zeros(4), beta=0.1, prompt_count=3, max_iter=10,
+        relative_gap=1e-10,
+    )
+    np.testing.assert_allclose(result["candidate_probabilities"], 0.25)
+    np.testing.assert_allclose(result["preference_curvature"], 0.25)
+    np.testing.assert_allclose(result["conditional_edge_distribution"], 1 / 6)
+    assert result["converged"]
+    assert result["algebraic_connectivity"] > 0
+
+
+def test_reduced_solver_objective_equals_full_laplacian_pseudoinverse_trace():
+    result = solve_prompt_graph(
+        np.array([-0.4, -0.1, 0.2, 0.7]), beta=0.3, prompt_count=5,
+        max_iter=1500, relative_gap=2e-5,
+    )
+    pairs = np.asarray(list(combinations(range(4), 2)))
+    incidence = np.zeros((len(pairs), 4))
+    incidence[np.arange(len(pairs)), pairs[:, 0]] = 1
+    incidence[np.arange(len(pairs)), pairs[:, 1]] = -1
+    policy = incidence.T @ (result["policy_edge_weights"][:, None] * incidence)
+    preference = incidence.T @ (
+        (result["conditional_edge_distribution"] * result["preference_curvature"])[:, None]
+        * incidence
+    )
+    full_value = np.trace(policy @ np.linalg.pinv(preference, hermitian=True))
+    np.testing.assert_allclose(result["objective"], full_value, rtol=1e-9, atol=1e-11)
+
+
+def test_square_root_prompt_allocation_identity_and_nonuniform_mass():
+    objectives = np.array([1.0, 4.0, 9.0])
+    alpha, value = allocate_prompt_mass(objectives)
+    np.testing.assert_allclose(alpha, [1 / 6, 2 / 6, 3 / 6])
+    np.testing.assert_allclose(value, 36.0)
+    np.testing.assert_allclose(np.sum(objectives / alpha), value)
+
+
+def test_global_design_is_local_shapes_plus_square_root_layer_without_pilot_offset():
+    utilities = np.array([
+        [0.0, 0.0, 0.0, 0.0],
+        [-0.2, 0.0, 0.1, 0.35],
+        [-0.4, -0.1, 0.25, 0.5],
+    ])
+    result = solve_fixed_pool_graph_design(
+        utilities, beta=0.5, max_iter=2000, relative_gap=2e-5,
+    )
+    assert result["pilot_information_offset"] is None
+    assert result["global_edge_distribution"].shape == (3, 6)
+    np.testing.assert_allclose(result["global_edge_distribution"].sum(), 1.0)
+    np.testing.assert_allclose(
+        result["global_edge_distribution"].sum(axis=1),
+        result["prompt_distribution"],
+    )
+    assert all(item["algebraic_connectivity"] > 1e-12 for item in result["local"])
+    assert all(item["converged"] for item in result["local"])
+    expected = np.sqrt(result["local_objectives"])
+    expected /= expected.sum()
+    np.testing.assert_allclose(result["prompt_distribution"], expected)
