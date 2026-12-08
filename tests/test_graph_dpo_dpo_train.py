@@ -19,6 +19,7 @@ from prism.graph_dpo.dpo_train import (
     phase2_contract,
     pilot_contract,
     validate_trainer_bindings,
+    validate_dpo_execution_authorization,
     validate_warmup_checkpoint,
 )
 
@@ -236,8 +237,32 @@ def test_continuation_requires_optimizer_scheduler_and_rng_state(tmp_path):
 
 
 def test_plan_only_entry_fails_before_optional_imports():
-    with pytest.raises(PermissionError, match="plan-only"):
+    with pytest.raises(PermissionError, match="hash-bound"):
         create_dpo_trainer(config(), OURS_WARMUP, execution_authorized=True)
+
+
+def test_external_authorization_activates_without_mutating_frozen_config():
+    from prism.graph_dpo.orchestrator import (
+        build_plan,
+        make_execution_authorization,
+    )
+
+    c = config()
+    assert c["execution"]["allow_training"] is False
+    plan = build_plan(c)
+    authorization = make_execution_authorization(
+        plan, stages=["dpo_ours_warmup"], scopes=["stage_execute"],
+        authority_note="User explicitly authorized the new graph experiment",
+        nonce="dpo-activation-test-0001",
+    )
+    value = validate_dpo_execution_authorization(
+        c, OURS_WARMUP, execution_plan=plan,
+        execution_authorization=authorization,
+        authorization_token=authorization["authorization_sha256"],
+        confirm_plan_sha256=plan["plan_sha256"],
+    )
+    assert value["stage"] == "dpo_ours_warmup"
+    assert c["execution"]["allow_training"] is False
 
 
 def test_final_adapter_is_saved_hashed_and_never_overwritten(tmp_path):

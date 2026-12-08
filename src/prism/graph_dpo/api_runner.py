@@ -1,8 +1,15 @@
 """Dry-run and budget contract for graph-DPO OpenAI preference labels.
 
-This module deliberately has no network execution entry point.  Dispatch will
-later use :mod:`prism.api_budget` so reservations, response caching, and replay
-retain the repository's existing crash-safe semantics.
+This module deliberately has no network execution entry point.  The explicit
+executor in :mod:`prism.graph_dpo.api_dispatch` reuses :mod:`prism.api_budget`
+so reservations, response caching, and replay retain the repository's existing
+crash-safe semantics.
+
+Compatibility was checked against the official GPT-6 Luna model catalog,
+Responses create reference, and prompt-caching guide on 2026-12-08.  The model
+supports Responses, structured outputs, and ``reasoning.effort=medium``.  The
+request pins standard processing and disables implicit prompt-cache writes;
+unit tests validate the wire schema without sending a provider request.
 """
 import json
 import hashlib
@@ -25,6 +32,7 @@ MAX_OUTPUT_TOKENS = 512
 REASONING_EFFORT = "medium"
 SERVICE_TIER = "default"
 PROMPT_VERSION = "hh_pairwise_preference_v1"
+CONSERVATIVE_MAX_INPUT_TOKENS = 3584
 
 
 def _sha256_json(value):
@@ -49,6 +57,7 @@ def labeling_profile():
         "hard_cap_usd": HARD_CAP_USD,
         "review_ceiling_usd": REVIEW_CEILING_USD,
         "prompt_version": PROMPT_VERSION,
+        "conservative_max_input_tokens": CONSERVATIVE_MAX_INPUT_TOKENS,
         "price_date": PRICE_DATE,
         "input_usd_per_million": PRICES[MODEL][0],
         "output_usd_per_million": PRICES[MODEL][4],
@@ -127,6 +136,9 @@ def build_payload(conversation, response_a, response_b, *, strict_binary=False):
         "text": {"format": _format_schema(strict_binary)},
         "max_output_tokens": MAX_OUTPUT_TOKENS,
         "service_tier": SERVICE_TIER,
+        # Explicit mode with no marked breakpoints disables prompt-cache writes;
+        # pin 30m as defense in depth so a project default cannot select 12h.
+        "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
         "store": False,
     }
 
@@ -280,6 +292,8 @@ def dry_run_plan(*, pilot_edges, main_union_edges, max_input_tokens):
     maximum = worst_case_cost_usd(keys, max_input_tokens=max_input_tokens)
     if maximum > HARD_CAP_USD:
         raise ValueError("Worst-case API plan exceeds the authorized hard cap")
+    if maximum > REVIEW_CEILING_USD:
+        raise ValueError("Worst-case API plan exceeds the automatic review ceiling")
     return {
         "network_calls_started": False,
         "label_observation_keys": keys,

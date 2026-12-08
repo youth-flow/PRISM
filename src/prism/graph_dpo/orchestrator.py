@@ -1,0 +1,796 @@
+"""Plan-only orchestration contract for the fixed-pool graph-DPO study.
+
+This module deliberately contains no model, CUDA, scheduler, or network
+runtime.  It turns the frozen experiment configuration into a deterministic
+stage DAG, records the Saltcity resource/launcher shape, and defines
+hash-bound completion receipts for future executors.  In particular, a stage
+being *ready* only means that its declared dependencies are complete; it is
+never authorization to submit a job or call a paid API.
+"""
+
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from .config import validate
+
+
+DAG_PROTOCOL = "graph_dpo_stage_dag_v1"
+RECEIPT_PROTOCOL = "graph_dpo_stage_receipt_v1"
+AUTHORIZATION_PROTOCOL = "graph_dpo_execution_authorization_v1"
+DEFAULT_SHARDS = 32
+DEFAULT_ARRAY_PARALLELISM = 8
+DPO_STAGES = (
+    "dpo_ours_warmup",
+    "dpo_ours_continuation",
+    "dpo_willma_direct",
+    "dpo_uniform_direct",
+)
+EVALUATION_RUNS = (
+    "ours_warmup",
+    "pilot_graph",
+    "han_goyal_ma_v2_global",
+    "uniform_global",
+)
+_NAME = re.compile(r"[a-z0-9][a-z0-9_]*\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+AUTHORIZATION_SCOPES = (
+    "cluster_commands", "cluster_submit", "stage_execute",
+)
+
+
+def hash_json(value):
+    """Return a stable SHA-256 for a JSON-compatible value."""
+    encoded = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _config_contract(config):
+    return {key: deepcopy(value) for key, value in config.items()
+            if not key.startswith("_")}
+
+
+def _file(path, *, content):
+    return {
+        "kind": "file", "path": path, "content": content,
+        "sha256_required": True, "overwrite": False,
+    }
+
+
+def _tree(path, *, content):
+    return {
+        "kind": "tree", "path": path, "content": content,
+        "tree_sha256_required": True, "overwrite": False,
+    }
+
+
+def _shard_set(path, shards, suffix, *, content):
+    return {
+        "kind": "shard_set", "path_pattern": path,
+        "suffix": suffix, "count": shards, "content": content,
+        "per_shard_sha256_required": True, "coverage": "exactly_once",
+        "overwrite": False,
+    }
+
+
+def _cpu(*, cpus, memory_gib, hours, workers=1):
+    return {
+        "class": "cpu", "saltcity_profile": "v3_cpu_compatible",
+        "nodes": 1, "ntasks": 1, "cpus_per_task": cpus,
+        "memory_gib": memory_gib, "time_hours": hours,
+        "workers": workers, "gpus": 0,
+        "launcher": {"kind": "python_module", "module": "prism.graph_dpo"},
+    }
+
+
+def _manual_import():
+    return {
+        "class": "manual_offline_import", "nodes": 0, "ntasks": 0,
+        "cpus_per_task": 0, "memory_gib": 0, "gpus": 0,
+        "launcher": {"kind": "none", "network": False},
+    }
+
+
+def _gpu_array(*, shards, parallelism, hours, purpose):
+    return {
+        "class": "gpu_array", "saltcity_profile": "v3_single_gpu_array",
+        "nodes_per_task": 1, "ntasks_per_task": 1,
+        "gpus_per_task": 1, "cpus_per_task": 8,
+        "memory_gib_per_task": 64, "time_hours_per_task": hours,
+        "array": {
+            "first": 0, "last": shards - 1,
+            "count": shards, "max_parallel": parallelism,
+            "slurm_expression": f"0-{shards - 1}%{parallelism}",
+            "shard_index_source": "SLURM_ARRAY_TASK_ID",
+        },
+        "launcher": {
+            "kind": "python_module", "module": "prism.graph_dpo",
+            "one_process_per_gpu": True,
+        },
+        "purpose": purpose,
+    }
+
+
+def _torchrun(*, hours):
+    return {
+        "class": "gpu_distributed", "saltcity_profile": "v3_four_gpu_single_node",
+        "nodes": 1, "ntasks": 1, "gpus": 4, "gpus_per_node": 4,
+        "cpus_per_task": 32, "memory_gib": 256, "time_hours": hours,
+        "launcher": {
+            "kind": "torchrun", "standalone": True,
+            "nproc_per_node": 4, "world_size": 4, "backend": "nccl",
+            "argv_prefix": ["torchrun", "--standalone", "--nproc_per_node=4"],
+            "module": "prism.graph_dpo",
+        },
+    }
+
+
+def _add(stages, stage, *, phase, dependencies, resource, outputs,
+         purpose, action="compute", run=None, external_gate=None,
+         executor_status="adapter_missing", available_components=()):
+    if not _NAME.fullmatch(stage):
+        raise ValueError(f"Invalid graph-DPO stage name: {stage}")
+    value = {
+        "stage": stage, "phase": phase, "dependencies": list(dependencies),
+        "action": action, "purpose": purpose, "resource": resource,
+        "outputs": outputs,
+        "executor": {
+            "status": executor_status,
+            "entrypoint": "python -m prism.graph_dpo stage",
+            "available_components": list(available_components),
+        },
+        "execution_authorized_by_plan": False,
+    }
+    if run is not None:
+        value["run"] = run
+    if external_gate is not None:
+        value["external_gate"] = external_gate
+    value["contract_sha256"] = hash_json(value)
+    stages.append(value)
+
+
+def build_plan(config, *, run_root="results/graph-dpo-v2",
+               shards=DEFAULT_SHARDS,
+               array_parallelism=DEFAULT_ARRAY_PARALLELISM):
+    """Build the deterministic production DAG without touching the filesystem."""
+    validate(config)
+    if type(shards) is not int or shards != DEFAULT_SHARDS:
+        raise ValueError("The production graph-DPO plan freezes exactly 32 shards")
+    if (type(array_parallelism) is not int or array_parallelism < 1
+            or array_parallelism > DEFAULT_ARRAY_PARALLELISM):
+        raise ValueError("array_parallelism must be an integer in [1,8]")
+    if not isinstance(run_root, (str, Path)) or not str(run_root).strip():
+        raise ValueError("run_root must be a nonempty path")
+
+    contract = _config_contract(config)
+    prompt_count = contract["data"]["prompt_count"]
+    if prompt_count % shards:
+        raise ValueError("Prompt count must divide evenly across frozen shards")
+    root = Path(run_root).as_posix().rstrip("/")
+    stages = []
+
+    _add(
+        stages, "preflight", phase="contract", dependencies=(),
+        resource=_cpu(cpus=4, memory_gib=6, hours=1),
+        outputs=[_file(f"{root}/contracts/preflight.json",
+                       content="config, source revisions, environment and capacity audit")],
+        purpose="Validate only; download, model load, API access and submission are forbidden.",
+        action="validate",
+        executor_status="available",
+        available_components=("config_validation", "plan_hash_validation", "receipt_sealing"),
+    )
+    _add(
+        stages, "candidate_rollout_shards", phase="candidate_pool",
+        dependencies=("preflight",),
+        resource=_gpu_array(shards=shards, parallelism=array_parallelism,
+                            hours=12, purpose="reference-policy fixed-pool rollout"),
+        outputs=[_shard_set(
+            f"{root}/candidate_pool/shards/part-{{index:05d}}-of-{shards:05d}",
+            shards, ".jsonl", content="32 prompts x 6 candidates from pinned pi_0")],
+        purpose="Generate the candidate pool once from pi_0 in 32 disjoint prompt shards.",
+    )
+    _add(
+        stages, "candidate_pool_merge", phase="candidate_pool",
+        dependencies=("candidate_rollout_shards",),
+        resource=_cpu(cpus=8, memory_gib=12, hours=4),
+        outputs=[
+            _file(f"{root}/candidate_pool/pool.jsonl",
+                  content="prompt-major fixed candidate pool"),
+            _file(f"{root}/candidate_pool/manifest.json",
+                  content="coverage, shard hashes, model revision and decoding contract"),
+        ],
+        purpose="Verify exact prompt coverage, canonical order and immutable shard hashes.",
+        action="fan_in",
+    )
+    _add(
+        stages, "pi0_forward_shards", phase="direct_design",
+        dependencies=("candidate_pool_merge",),
+        resource=_gpu_array(shards=shards, parallelism=array_parallelism,
+                            hours=8, purpose="pi_0 WillMa forward"),
+        outputs=[_shard_set(
+            f"{root}/forward/pi0/shards/part-{{index:05d}}-of-{shards:05d}",
+            shards, ".npz",
+            content="sequence log-probabilities and last-token hidden states")],
+        purpose="Run the pinned start policy only; these features belong to WillMa and graph utilities.",
+    )
+    _add(
+        stages, "pi0_forward_merge", phase="direct_design",
+        dependencies=("pi0_forward_shards",),
+        resource=_cpu(cpus=8, memory_gib=24, hours=4),
+        outputs=[
+            _file(f"{root}/forward/pi0/pool.npz",
+                  content="M x k logps and M x k x d last-token features"),
+            _file(f"{root}/forward/pi0/manifest.json",
+                  content="shape, order, dtype and shard-hash audit"),
+        ],
+        purpose="Merge and validate the 32 pi_0 forward shards.", action="fan_in",
+    )
+    _add(
+        stages, "warmup_manifest", phase="pilot",
+        dependencies=("candidate_pool_merge",),
+        resource=_cpu(cpus=4, memory_gib=6, hours=1),
+        outputs=[_file(f"{root}/selection/pilot/warmup_manifest.json",
+                       content="one uniform edge per prompt, n1=1024, returned to pool")],
+        purpose="Freeze the domain-separated per-prompt uniform warmup selection.",
+    )
+    _add(
+        stages, "pilot_label_export", phase="pilot",
+        dependencies=("warmup_manifest",),
+        resource=_cpu(cpus=4, memory_gib=6, hours=1),
+        outputs=[
+            _file(f"{root}/labels/pilot/requests.jsonl",
+                  content="method-blind AB/BA requests without credentials"),
+            _file(f"{root}/labels/pilot/export_manifest.json",
+                  content="request hashes, candidate-pool hash and cost envelope"),
+        ],
+        purpose="Export offline pilot label requests; this stage performs no network calls.",
+        action="offline_export",
+    )
+    _add(
+        stages, "pilot_label_import", phase="pilot",
+        dependencies=("pilot_label_export",), resource=_manual_import(),
+        outputs=[
+            _file(f"{root}/labels/pilot/ledger.jsonl",
+                  content="validated binary pilot labels and source response hashes"),
+            _file(f"{root}/labels/pilot/import_manifest.json",
+                  content="complete request coverage and adjudication audit"),
+        ],
+        purpose="Validate externally obtained responses; never dispatch from the cluster.",
+        action="offline_import",
+        external_gate="rotated key, separately run local dispatcher, and complete response bundle",
+    )
+    _add(
+        stages, "dpo_ours_warmup", phase="training",
+        dependencies=("pilot_label_import",), resource=_torchrun(hours=8),
+        outputs=[
+            _tree(f"{root}/training/ours_warmup/checkpoint-32",
+                  content="resumable LoRA, optimizer, scheduler, RNG and Trainer state"),
+            _file(f"{root}/training/ours_warmup/training_receipt.json",
+                  content="1024 examples x 2 exposures, optimizer steps [0,32)")],
+        purpose="Train only the adaptive warmup and preserve the full resumable step-32 state.",
+        run="ours_warmup",
+    )
+    _add(
+        stages, "pilot_forward_shards", phase="adaptive_design",
+        dependencies=("candidate_pool_merge", "dpo_ours_warmup"),
+        resource=_gpu_array(shards=shards, parallelism=array_parallelism,
+                            hours=8, purpose="pilot policy forward"),
+        outputs=[_shard_set(
+            f"{root}/forward/pilot/shards/part-{{index:05d}}-of-{shards:05d}",
+            shards, ".npz", content="pilot sequence log-probabilities over fixed candidates")],
+        purpose="Forward the fixed candidate pool through the step-32 pilot policy.",
+    )
+    _add(
+        stages, "pilot_forward_merge", phase="adaptive_design",
+        dependencies=("pilot_forward_shards",),
+        resource=_cpu(cpus=8, memory_gib=16, hours=4),
+        outputs=[
+            _file(f"{root}/forward/pilot/pool.npz",
+                  content="M x k pilot sequence log-probabilities"),
+            _file(f"{root}/forward/pilot/manifest.json",
+                  content="shape, order, dtype and checkpoint-hash audit"),
+        ],
+        purpose="Merge and validate all pilot forward shards.", action="fan_in",
+    )
+    _add(
+        stages, "graph_design_solve", phase="adaptive_design",
+        dependencies=("pi0_forward_merge", "pilot_forward_merge"),
+        resource=_cpu(cpus=32, memory_gib=48, hours=12, workers=32),
+        outputs=[
+            _file(f"{root}/design/pilot_graph.npz",
+                  content="1024 local graph designs and square-root prompt allocation"),
+            _file(f"{root}/design/pilot_graph.report.json",
+                  content="coverage, convergence and objective audit"),
+        ],
+        purpose="Solve independent prompt graph subproblems, then apply the global square-root allocation.",
+    )
+    _add(
+        stages, "willma_design_solve", phase="direct_design",
+        dependencies=("pi0_forward_merge",),
+        resource=_cpu(cpus=32, memory_gib=48, hours=12, workers=1),
+        outputs=[
+            _file(f"{root}/design/han_goyal_ma_v2_global.npz",
+                  content="standardized PCA/loglinear global edge distribution"),
+            _file(f"{root}/design/han_goyal_ma_v2_global.report.json",
+                  content="preprocessing and Frank-Wolfe convergence audit"),
+        ],
+        purpose="Fit and solve the direct WillMa loglinear/PCA design from pi_0 only.",
+    )
+    _add(
+        stages, "mixed_size_manifests", phase="main_selection",
+        dependencies=("candidate_pool_merge", "graph_design_solve", "willma_design_solve"),
+        resource=_cpu(cpus=8, memory_gib=12, hours=2),
+        outputs=[
+            _file(f"{root}/selection/main/joint_receipt.json",
+                  content="shared edge-keyed Gumbels and per-arm selection hashes"),
+            _file(f"{root}/selection/main/pilot_graph.json",
+                  content="n2=8192 adaptive manifest"),
+            _file(f"{root}/selection/main/han_goyal_ma_v2_global.json",
+                  content="N=9216 WillMa direct manifest"),
+            _file(f"{root}/selection/main/uniform_global.json",
+                  content="N=9216 uniform direct manifest"),
+        ],
+        purpose="Freeze the mixed-size common-Gumbel sample without excluding warmup edges.",
+    )
+    _add(
+        stages, "main_label_export", phase="main_labels",
+        dependencies=("mixed_size_manifests",),
+        resource=_cpu(cpus=8, memory_gib=12, hours=2),
+        outputs=[
+            _file(f"{root}/labels/main/requests.jsonl",
+                  content="deduplicated method-blind main-union AB/BA requests"),
+            _file(f"{root}/labels/main/export_manifest.json",
+                  content="per-arm references, union hashes and cost envelope"),
+        ],
+        purpose="Export the deduplicated main label union; this stage performs no network calls.",
+        action="offline_export",
+    )
+    _add(
+        stages, "main_label_import", phase="main_labels",
+        dependencies=("main_label_export",), resource=_manual_import(),
+        outputs=[
+            _file(f"{root}/labels/main/ledger.jsonl",
+                  content="validated shared main labels and response hashes"),
+            _file(f"{root}/labels/main/import_manifest.json",
+                  content="union coverage, per-arm projections and adjudication audit"),
+        ],
+        purpose="Import externally obtained main responses without any cluster credential.",
+        action="offline_import",
+        external_gate="rotated key, separately run local dispatcher, and complete response bundle",
+    )
+    _add(
+        stages, "dpo_ours_continuation", phase="training",
+        dependencies=("dpo_ours_warmup", "main_label_import"),
+        resource=_torchrun(hours=24),
+        outputs=[
+            _tree(f"{root}/training/pilot_graph/final_adapter",
+                  content="final pilot_graph LoRA adapter"),
+            _file(f"{root}/training/pilot_graph/training_receipt.json",
+                  content="8192 examples x 2 exposures, resumed optimizer steps [32,288)")],
+        purpose="Resume the exact warmup optimizer/scheduler/RNG state and train n2 only.",
+        run="ours_continuation",
+    )
+    _add(
+        stages, "dpo_willma_direct", phase="training",
+        dependencies=("main_label_import",), resource=_torchrun(hours=24),
+        outputs=[
+            _tree(f"{root}/training/han_goyal_ma_v2_global/final_adapter",
+                  content="final WillMa-direct LoRA adapter"),
+            _file(f"{root}/training/han_goyal_ma_v2_global/training_receipt.json",
+                  content="9216 examples x 2 exposures, optimizer steps [0,288)")],
+        purpose="Train the WillMa baseline directly from pi_0 with a fresh adapter.",
+        run="han_goyal_ma_v2_global",
+    )
+    _add(
+        stages, "dpo_uniform_direct", phase="training",
+        dependencies=("main_label_import",), resource=_torchrun(hours=24),
+        outputs=[
+            _tree(f"{root}/training/uniform_global/final_adapter",
+                  content="final uniform-direct LoRA adapter"),
+            _file(f"{root}/training/uniform_global/training_receipt.json",
+                  content="9216 examples x 2 exposures, optimizer steps [0,288)")],
+        purpose="Train the uniform baseline directly from pi_0 with a fresh adapter.",
+        run="uniform_global",
+    )
+    _add(
+        stages, "evaluation_contract_import", phase="evaluation",
+        dependencies=("preflight",), resource=_manual_import(),
+        outputs=[_file(f"{root}/evaluation/evaluation_contract.json",
+                       content="frozen prompts, metrics, judge budget and comparator policy")],
+        purpose="Bind an evaluation protocol before generation; the experiment config does not yet freeze one.",
+        action="offline_import",
+        external_gate="explicit evaluation dataset, metrics, comparator and separate judge-budget contract",
+    )
+
+    training_dependency = {
+        "ours_warmup": "dpo_ours_warmup",
+        "pilot_graph": "dpo_ours_continuation",
+        "han_goyal_ma_v2_global": "dpo_willma_direct",
+        "uniform_global": "dpo_uniform_direct",
+    }
+    evaluation_merges = []
+    for run in EVALUATION_RUNS:
+        generate = f"evaluation_generate_{run}"
+        merge = f"evaluation_merge_{run}"
+        _add(
+            stages, generate, phase="evaluation",
+            dependencies=("evaluation_contract_import", training_dependency[run]),
+            resource=_gpu_array(shards=shards, parallelism=array_parallelism,
+                                hours=8, purpose=f"evaluation generation for {run}"),
+            outputs=[_shard_set(
+                f"{root}/evaluation/{run}/shards/part-{{index:05d}}-of-{shards:05d}",
+                shards, ".jsonl", content="generated responses and model-side audit values")],
+            purpose=f"Generate the frozen evaluation suite for {run} in 32 shards.",
+            run=run,
+        )
+        _add(
+            stages, merge, phase="evaluation", dependencies=(generate,),
+            resource=_cpu(cpus=8, memory_gib=12, hours=4),
+            outputs=[
+                _file(f"{root}/evaluation/{run}/responses.jsonl",
+                      content="merged exactly-once evaluation responses"),
+                _file(f"{root}/evaluation/{run}/offline_metrics.json",
+                      content="only metrics authorized by the imported evaluation contract"),
+            ],
+            purpose=f"Merge {run} shards and compute deterministic offline metrics.",
+            action="fan_in", run=run,
+        )
+        evaluation_merges.append(merge)
+
+    _add(
+        stages, "evaluation_judge_export", phase="evaluation",
+        dependencies=tuple(evaluation_merges),
+        resource=_cpu(cpus=4, memory_gib=6, hours=2),
+        outputs=[
+            _file(f"{root}/evaluation/judge/requests.jsonl",
+                  content="blind evaluation requests under the imported comparator contract"),
+            _file(f"{root}/evaluation/judge/export_manifest.json",
+                  content="request hashes and separately authorized cost envelope"),
+        ],
+        purpose="Export evaluation judge requests only; the training-label budget is not reused.",
+        action="offline_export",
+    )
+    _add(
+        stages, "evaluation_judge_import", phase="evaluation",
+        dependencies=("evaluation_judge_export",), resource=_manual_import(),
+        outputs=[_file(f"{root}/evaluation/judge/ledger.jsonl",
+                       content="validated blind evaluation results and response hashes")],
+        purpose="Import evaluation judgments produced under a separate explicit budget.",
+        action="offline_import",
+        external_gate="separately authorized evaluation-judge execution and complete response bundle",
+    )
+    _add(
+        stages, "evaluation_aggregate", phase="evaluation",
+        dependencies=(*evaluation_merges, "evaluation_judge_import"),
+        resource=_cpu(cpus=8, memory_gib=12, hours=4),
+        outputs=[_file(f"{root}/evaluation/summary.json",
+                       content="hash-bound four-run evaluation summary")],
+        purpose="Aggregate only metrics bound by the imported evaluation contract.",
+    )
+
+    plan = {
+        "protocol": DAG_PROTOCOL,
+        "experiment_protocol": contract["protocol"],
+        "config_sha256": hash_json(contract),
+        "run_root": root,
+        "execution": {
+            "mode": "dry_run_default",
+            "base_config_mode": contract["execution"]["mode"],
+            "activation_overlay_supported": True,
+            "command_generation_supported": True,
+            "cluster_submit_adapter_supported": True,
+            "scientific_stage_executors_complete": False,
+            "authorization_protocol": AUTHORIZATION_PROTOCOL,
+            "required_authorization_scopes": list(AUTHORIZATION_SCOPES),
+            "allow_training_without_authorization": False,
+            "allow_paid_api_calls": False,
+            "jobs_submitted": False, "network_calls_started": False,
+            "models_loaded": False, "gpus_touched": False,
+            "activation_blocker": contract["execution"]["activation_blocker"],
+        },
+        "dimensions": {
+            "prompts": prompt_count,
+            "candidates_per_prompt": contract["candidate_pool"]["candidates_per_prompt"],
+            "candidate_edges": contract["candidate_pool"]["candidate_edge_count"],
+            "shards": shards, "prompts_per_shard": prompt_count // shards,
+            "pilot_preferences": contract["budget"]["pilot_preferences"],
+            "adaptive_main_preferences": contract["budget"]["acquisition_preferences"],
+            "direct_preferences_per_arm": contract["budget"]["direct_preferences"],
+        },
+        "fairness": {
+            "labels_per_arm": contract["budget"]["total_preferences"],
+            "epochs_per_example": contract["dpo"]["common_schedule"]["epochs_per_example"],
+            "optimizer_steps_per_arm": contract["dpo"]["common_schedule"]["total_optimizer_steps_per_arm"],
+            "adaptive_step_intervals": [[0, 32], [32, 288]],
+            "direct_step_interval": [0, 288],
+        },
+        "dpo_stages": list(DPO_STAGES),
+        "evaluation_runs": list(EVALUATION_RUNS),
+        "runtime_coverage": {
+            "implemented": [value["stage"] for value in stages
+                            if value["executor"]["status"] == "available"],
+            "missing_adapters": [value["stage"] for value in stages
+                                 if value["executor"]["status"] != "available"],
+        },
+        "stages": stages,
+    }
+    plan["topological_order"] = topological_order(plan)
+    plan["plan_sha256"] = hash_json(plan)
+    return plan
+
+
+def _stage_table(plan):
+    if not isinstance(plan, dict) or plan.get("protocol") != DAG_PROTOCOL:
+        raise ValueError("Expected a graph-DPO stage DAG")
+    stages = plan.get("stages")
+    if not isinstance(stages, list) or not stages:
+        raise ValueError("Plan must contain stages")
+    table = {}
+    for spec in stages:
+        if not isinstance(spec, dict) or not _NAME.fullmatch(str(spec.get("stage", ""))):
+            raise ValueError("Invalid stage specification")
+        name = spec["stage"]
+        if name in table:
+            raise ValueError(f"Duplicate stage: {name}")
+        expected = {key: value for key, value in spec.items() if key != "contract_sha256"}
+        if spec.get("contract_sha256") != hash_json(expected):
+            raise ValueError(f"Stage contract hash changed: {name}")
+        table[name] = spec
+    for name, spec in table.items():
+        dependencies = spec.get("dependencies")
+        if (not isinstance(dependencies, list) or len(set(dependencies)) != len(dependencies)
+                or name in dependencies or any(dep not in table for dep in dependencies)):
+            raise ValueError(f"Invalid dependencies for stage: {name}")
+    return table
+
+
+def topological_order(plan):
+    """Return a stable topological order and reject missing/cyclic dependencies."""
+    table = _stage_table(plan)
+    remaining = {name: set(spec["dependencies"]) for name, spec in table.items()}
+    order = []
+    while remaining:
+        ready = [name for name in table if name in remaining and not remaining[name]]
+        if not ready:
+            raise ValueError("Graph-DPO stage dependency cycle")
+        order.extend(ready)
+        for name in ready:
+            remaining.pop(name)
+        for dependencies in remaining.values():
+            dependencies.difference_update(ready)
+    return order
+
+
+def validate_plan(plan):
+    """Validate every stage contract plus the deterministic plan hash."""
+    if not isinstance(plan, dict):
+        raise ValueError("Plan must be a mapping")
+    expected = {key: value for key, value in plan.items() if key != "plan_sha256"}
+    if plan.get("plan_sha256") != hash_json(expected):
+        raise ValueError("Graph-DPO plan hash changed")
+    order = topological_order(plan)
+    if plan.get("topological_order") != order:
+        raise ValueError("Stored topological order changed")
+    execution = plan.get("execution")
+    if (not isinstance(execution, dict)
+            or execution.get("mode") != "dry_run_default"
+            or execution.get("base_config_mode") != "plan_only"
+            or execution.get("activation_overlay_supported") is not True
+            or execution.get("command_generation_supported") is not True
+            or execution.get("allow_training_without_authorization") is not False
+            or execution.get("allow_paid_api_calls") is not False):
+        raise ValueError("Graph-DPO plan must remain fail-closed")
+    return plan
+
+
+def make_execution_authorization(plan, *, stages, scopes, authority_note,
+                                 nonce):
+    """Create a non-secret activation token bound to one immutable DAG.
+
+    The token records explicit authority; it does not grant paid-API access and
+    cannot make a missing scientific executor available.
+    """
+    validate_plan(plan)
+    table = _stage_table(plan)
+    if (not isinstance(stages, (list, tuple)) or not stages
+            or len(set(stages)) != len(stages)
+            or any(stage not in table for stage in stages)):
+        raise ValueError("authorization stages must be a nonempty unique plan subset")
+    if (not isinstance(scopes, (list, tuple)) or not scopes
+            or len(set(scopes)) != len(scopes)
+            or any(scope not in AUTHORIZATION_SCOPES for scope in scopes)):
+        raise ValueError(f"authorization scopes must be a subset of {AUTHORIZATION_SCOPES}")
+    if not isinstance(authority_note, str) or len(authority_note.strip()) < 12:
+        raise ValueError("authority_note must record the explicit user authority")
+    if (not isinstance(nonce, str) or len(nonce) < 16
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", nonce)):
+        raise ValueError("nonce must contain at least 16 safe characters")
+    value = {
+        "protocol": AUTHORIZATION_PROTOCOL,
+        "plan_sha256": plan["plan_sha256"],
+        "stages": list(stages), "scopes": list(scopes),
+        "authority_note": authority_note.strip(), "nonce": nonce,
+        "paid_api_calls_authorized": False,
+        "acknowledgements": {
+            "new_graph_experiment": True,
+            "compute_may_be_billable": True,
+            "missing_executors_remain_blocked": True,
+        },
+    }
+    value["authorization_sha256"] = hash_json(value)
+    return value
+
+
+def validate_execution_authorization(plan, authorization, *, token,
+                                     confirm_plan_sha256, stage,
+                                     required_scope):
+    """Validate the three-part activation gate used by CLI and dispatcher."""
+    validate_plan(plan)
+    if not isinstance(authorization, dict):
+        raise PermissionError("A hash-bound execution authorization is required")
+    expected = hash_json({key: value for key, value in authorization.items()
+                          if key != "authorization_sha256"})
+    if (authorization.get("protocol") != AUTHORIZATION_PROTOCOL
+            or authorization.get("authorization_sha256") != expected
+            or token != expected):
+        raise PermissionError("Execution authorization token is absent or invalid")
+    if (authorization.get("plan_sha256") != plan["plan_sha256"]
+            or confirm_plan_sha256 != plan["plan_sha256"]):
+        raise PermissionError("Execution authorization is not bound to this confirmed plan")
+    if (authorization.get("paid_api_calls_authorized") is not False
+            or authorization.get("acknowledgements") != {
+                "new_graph_experiment": True,
+                "compute_may_be_billable": True,
+                "missing_executors_remain_blocked": True,
+            }):
+        raise PermissionError("Execution authorization acknowledgements changed")
+    if stage not in authorization.get("stages", []):
+        raise PermissionError(f"Stage is outside the authorization: {stage}")
+    if required_scope not in authorization.get("scopes", []):
+        raise PermissionError(f"Authorization lacks scope: {required_scope}")
+    return authorization
+
+
+def _hash_table(value, name, *, nonempty=False):
+    if not isinstance(value, dict) or (nonempty and not value):
+        raise ValueError(f"{name} must be {'a nonempty' if nonempty else 'a'} mapping")
+    if any(not isinstance(path, str) or not path or not _SHA256.fullmatch(str(sha))
+           for path, sha in value.items()):
+        raise ValueError(f"{name} must map nonempty paths to lowercase SHA-256 digests")
+    return dict(value)
+
+
+def make_stage_receipt(plan, stage, completed_receipts, *,
+                       input_sha256, output_sha256):
+    """Create a pure completion receipt after a future executor hashes files."""
+    validate_plan(plan)
+    table = _stage_table(plan)
+    if stage not in table:
+        raise ValueError(f"Unknown graph-DPO stage: {stage}")
+    if not isinstance(completed_receipts, dict):
+        raise ValueError("completed_receipts must be a mapping")
+    dependencies = table[stage]["dependencies"]
+    dependency_receipts = {}
+    for dependency in dependencies:
+        receipt = completed_receipts.get(dependency)
+        validate_stage_receipt(plan, receipt, expected_stage=dependency)
+        dependency_receipts[dependency] = receipt["receipt_sha256"]
+    value = {
+        "protocol": RECEIPT_PROTOCOL, "status": "complete", "stage": stage,
+        "plan_sha256": plan["plan_sha256"],
+        "stage_contract_sha256": table[stage]["contract_sha256"],
+        "dependency_receipts": dependency_receipts,
+        "input_sha256": _hash_table(input_sha256, "input_sha256"),
+        "output_sha256": _hash_table(output_sha256, "output_sha256", nonempty=True),
+    }
+    value["receipt_sha256"] = hash_json(value)
+    return value
+
+
+def validate_stage_receipt(plan, receipt, *, expected_stage=None,
+                           completed_receipts=None):
+    """Verify a receipt without trusting a filename or scheduler state."""
+    validate_plan(plan)
+    table = _stage_table(plan)
+    if not isinstance(receipt, dict):
+        raise ValueError("Stage receipt must be a mapping")
+    stage = receipt.get("stage")
+    if stage not in table or (expected_stage is not None and stage != expected_stage):
+        raise ValueError("Stage receipt names the wrong stage")
+    expected_hash = hash_json({key: value for key, value in receipt.items()
+                               if key != "receipt_sha256"})
+    if (receipt.get("protocol") != RECEIPT_PROTOCOL
+            or receipt.get("status") != "complete"
+            or receipt.get("plan_sha256") != plan["plan_sha256"]
+            or receipt.get("stage_contract_sha256") != table[stage]["contract_sha256"]
+            or receipt.get("receipt_sha256") != expected_hash):
+        raise ValueError(f"Invalid or mutated stage receipt: {stage}")
+    _hash_table(receipt.get("input_sha256"), "input_sha256")
+    _hash_table(receipt.get("output_sha256"), "output_sha256", nonempty=True)
+    dependencies = table[stage]["dependencies"]
+    dependency_receipts = receipt.get("dependency_receipts")
+    # JSON writers are free to sort object keys, so dependency identity must
+    # not rely on insertion order after a receipt is persisted and reloaded.
+    if (not isinstance(dependency_receipts, dict)
+            or set(dependency_receipts) != set(dependencies)):
+        raise ValueError("Receipt dependency table does not match the stage contract")
+    if any(not _SHA256.fullmatch(str(value)) for value in dependency_receipts.values()):
+        raise ValueError("Receipt dependency hashes must be SHA-256 digests")
+    if completed_receipts is not None:
+        for dependency in dependencies:
+            upstream = completed_receipts.get(dependency)
+            if (not isinstance(upstream, dict)
+                    or upstream.get("receipt_sha256") != dependency_receipts[dependency]):
+                raise ValueError(f"Missing or changed upstream receipt: {dependency}")
+    return receipt
+
+
+def ready_stages(plan, completed_receipts):
+    """Return dependency-ready stages after validating all supplied receipts."""
+    validate_plan(plan)
+    table = _stage_table(plan)
+    if not isinstance(completed_receipts, dict):
+        raise ValueError("completed_receipts must be a mapping")
+    if any(stage not in table for stage in completed_receipts):
+        raise ValueError("Receipt set contains an unknown stage")
+    verified = {}
+    for stage in plan["topological_order"]:
+        if stage in completed_receipts:
+            receipt = completed_receipts[stage]
+            validate_stage_receipt(
+                plan, receipt, expected_stage=stage, completed_receipts=verified,
+            )
+            verified[stage] = receipt
+    return [
+        stage for stage in plan["topological_order"]
+        if stage not in verified
+        and all(dependency in verified for dependency in table[stage]["dependencies"])
+    ]
+
+
+def stage_admission(plan, stage, completed_receipts, *, execute=False,
+                    authorization=None, authorization_token=None,
+                    confirm_plan_sha256=None):
+    """Describe readiness and apply the explicit activation overlay."""
+    validate_plan(plan)
+    table = _stage_table(plan)
+    if stage not in table:
+        raise ValueError(f"Unknown graph-DPO stage: {stage}")
+    ready = stage in ready_stages(plan, completed_receipts)
+    missing = [dependency for dependency in table[stage]["dependencies"]
+               if dependency not in completed_receipts]
+    value = {
+        "stage": stage, "ready": ready, "missing_dependencies": missing,
+        "action": table[stage]["action"],
+        "resource": deepcopy(table[stage]["resource"]),
+        "dry_run": not execute,
+        "execution_supported": table[stage]["executor"]["status"] == "available",
+        "execution_authorized": False, "jobs_submitted": False,
+        "network_calls_started": False, "models_loaded": False,
+        "gpus_touched": False,
+    }
+    if "external_gate" in table[stage]:
+        value["external_gate"] = table[stage]["external_gate"]
+    if execute:
+        validate_execution_authorization(
+            plan, authorization, token=authorization_token,
+            confirm_plan_sha256=confirm_plan_sha256, stage=stage,
+            required_scope="stage_execute",
+        )
+        if not ready:
+            raise PermissionError(f"Stage prerequisites are incomplete: {missing}")
+        if table[stage]["action"] == "offline_import":
+            raise PermissionError("Manual imports cannot be launched as cluster executors")
+        if table[stage]["executor"]["status"] != "available":
+            raise NotImplementedError(
+                f"Scientific runtime adapter is still missing for stage: {stage}"
+            )
+        value["dry_run"] = False
+        value["execution_authorized"] = True
+    return value
+

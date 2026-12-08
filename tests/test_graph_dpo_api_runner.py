@@ -50,6 +50,7 @@ def test_payload_uses_responses_structured_output_and_strict_adjudication():
     assert ordinary["model"] == MODEL
     assert ordinary["reasoning"] == {"effort": "medium"}
     assert ordinary["service_tier"] == "default" and ordinary["store"] is False
+    assert ordinary["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
     assert ordinary["text"]["format"]["schema"]["properties"]["preferred"]["enum"] == ["A", "B", "TIE"]
     assert strict["text"]["format"]["schema"]["properties"]["preferred"]["enum"] == ["A", "B"]
     assert "api_key" not in json.dumps(ordinary).lower()
@@ -97,6 +98,13 @@ def test_dry_run_maximum_for_new_protocol_fits_hard_cap():
     assert result["maximum_requests_with_adjudication"] == 49152
     assert result["maximum_attempts_including_retries"] == 147456
     assert result["worst_case_usd"] < HARD_CAP_USD
+
+
+def test_dry_run_never_relies_on_manual_contingency_to_finish():
+    # This plan is below $120 but above the $108 review stop.  It must be
+    # rejected before execution rather than assume contingency approval.
+    with pytest.raises(ValueError, match="review ceiling"):
+        dry_run_plan(pilot_edges=20_000, main_union_edges=0, max_input_tokens=3584)
 
 
 def test_budget_reuses_existing_atomic_ledger_and_stops_labels_at_review_ceiling(tmp_path):

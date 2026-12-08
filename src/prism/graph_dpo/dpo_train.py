@@ -14,6 +14,11 @@ import re
 import tempfile
 
 from .config import validate
+from .orchestrator import (
+    hash_json,
+    validate_execution_authorization,
+    validate_plan,
+)
 from prism.io import digest, dump
 
 
@@ -23,6 +28,12 @@ OURS_WARMUP = "ours_warmup"
 OURS_CONTINUATION = "ours_continuation"
 DIRECT_METHODS = ("han_goyal_ma_v2_global", "uniform_global")
 RUNS = (OURS_WARMUP, OURS_CONTINUATION, *DIRECT_METHODS)
+DPO_STAGE_BY_RUN = {
+    OURS_WARMUP: "dpo_ours_warmup",
+    OURS_CONTINUATION: "dpo_ours_continuation",
+    "han_goyal_ma_v2_global": "dpo_willma_direct",
+    "uniform_global": "dpo_uniform_direct",
+}
 ADAPTER_CONFIG = "adapter_config.json"
 ADAPTER_WEIGHTS = ("adapter_model.safetensors", "adapter_model.bin")
 
@@ -505,13 +516,59 @@ def finalize_trained_adapter(trainer, save_contract):
     return receipt
 
 
-def create_dpo_trainer(config, run, *, execution_authorized=False, contract=None,
+def validate_dpo_execution_authorization(config, run, *, execution_plan,
+                                         execution_authorization,
+                                         authorization_token,
+                                         confirm_plan_sha256):
+    """Bind DPO activation to the frozen config, DAG, stage and user token."""
+    _run_spec(config, run)
+    validate_plan(execution_plan)
+    frozen = {key: deepcopy(value) for key, value in config.items()
+              if not key.startswith("_")}
+    if execution_plan.get("config_sha256") != hash_json(frozen):
+        raise PermissionError("DPO activation plan is bound to a different config")
+    stage = DPO_STAGE_BY_RUN[run]
+    specs = [value for value in execution_plan["stages"]
+             if value.get("stage") == stage]
+    if (len(specs) != 1 or specs[0].get("run") != run
+            or stage not in execution_plan.get("dpo_stages", [])):
+        raise PermissionError("DPO run/stage binding changed")
+    validate_execution_authorization(
+        execution_plan, execution_authorization, token=authorization_token,
+        confirm_plan_sha256=confirm_plan_sha256, stage=stage,
+        required_scope="stage_execute",
+    )
+    return {
+        "stage": stage, "run": run,
+        "plan_sha256": execution_plan["plan_sha256"],
+        "config_sha256": execution_plan["config_sha256"],
+        "authorization_sha256": execution_authorization["authorization_sha256"],
+    }
+
+
+def create_dpo_trainer(config, run, *, execution_authorized=False,
+                       execution_plan=None, execution_authorization=None,
+                       authorization_token=None, confirm_plan_sha256=None,
+                       contract=None,
                        dataset_binding=None, warmup_checkpoint_path=None,
                        **trainer_kwargs):
-    """Create only a contract-bound Trainer after separate authorization."""
-    _run_spec(config, run)
-    if not execution_authorized or config["execution"]["allow_training"] is not True:
-        raise PermissionError("DPO execution is not authorized by plan-only config")
+    """Create a contract-bound Trainer under an external activation manifest.
+
+    ``execution_authorized=True`` is retained only as a fail-closed legacy
+    argument.  A mutable boolean or a mutation of the frozen plan-only config
+    is never sufficient authority.
+    """
+    if execution_plan is None or execution_authorization is None:
+        raise PermissionError(
+            "DPO execution requires a hash-bound external authorization; "
+            "the legacy execution_authorized boolean is insufficient"
+        )
+    activation = validate_dpo_execution_authorization(
+        config, run, execution_plan=execution_plan,
+        execution_authorization=execution_authorization,
+        authorization_token=authorization_token,
+        confirm_plan_sha256=confirm_plan_sha256,
+    )
     validation = validate_trainer_bindings(
         config, run, contract=contract, dataset_binding=dataset_binding,
         trainer_kwargs=trainer_kwargs,
@@ -539,6 +596,8 @@ def create_dpo_trainer(config, run, *, execution_authorized=False, contract=None
         ]
     trainer = DPOTrainer(**trainer_kwargs)
     trainer.prism_training_contract_sha256 = validation["contract_sha256"]
+    trainer.prism_execution_authorization_sha256 = activation["authorization_sha256"]
+    trainer.prism_execution_plan_sha256 = activation["plan_sha256"]
     trainer.prism_run = run
     trainer.prism_optimizer_step_end = validation["optimizer_step_end"]
     trainer.prism_resume_from_checkpoint = validation["resume_from_checkpoint"]
